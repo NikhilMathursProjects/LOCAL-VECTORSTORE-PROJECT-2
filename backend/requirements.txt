@@ -1,0 +1,7 @@
+faiss-cpu
+numpy
+pymongo
+langchain-core
+fastapi
+uvicorn
+pydantic
