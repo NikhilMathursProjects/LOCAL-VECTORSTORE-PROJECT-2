@@ -5,7 +5,6 @@ import Apple from './fresh';
 function App() {
   return (
     <div>
-      SDCHLIGGGA
       <Apple></Apple>
     </div>
   );
