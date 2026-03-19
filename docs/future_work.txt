@@ -15,3 +15,10 @@ Features to add:
 - ML infra (keep updating the index retraining etc thresholds based on current data) or whatever we can do in ML for better performance and scalabilitry
 - hybrid search (dense, sparse)
 - Security things if possible : Input val and all that
+
+
+
+
+
+
+

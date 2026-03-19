@@ -1,0 +1,1463 @@
+consistency needs to be created for important operations like:
+
+
+05/01/2026 - 12/01/2026
+adding data to the db
+
+
+
+deleting data in the db
+TOMBSTONE METHOD + STATE CHECKS
+
+
+updating data in the db
+
+
+When logging, 
+if a user does external write
+i need to ensure that faiss id is inserted properly, so check with the deleted faiss ids, and the max , and place faiss id
+
+                                                  x minutes                                              x inserts
+but only place the ids and re train index, every 10 minutes or until the writes reach a certain number :1000 inserts (can be changed by user),
+so basically even if we insert a million data items into mongodb, if its beyond the number above, we can just apply ids to all of them, and then re train the entire index
+so this number just means till how many inserts do we wait until we re train the index.
+or wait 10 minutes for it to re train the index (as long as there is atleast 1 new data else it skips and waits another 10 minutes)
+
+
+
+So basically when they write to the db on compass(external) ,my logger will see the data thats inserted, check if there is a faiss_id key 
+if there is : add it to the check_ids array for all data inserted, once all data has been looked into, i need to 
+if there isnt: check with faiss mapping, deleted ids set and the next_faiss_id, to insert the faiss ids based on when the data was inserted or for all data sequentially however they are in the array of how im checking them(array of mongo ids)
+
+
+
+
+# Vector Search System: Consistency & Crash-Safety Analysis
+
+**Reviewer:** Senior Backend Systems Engineer  
+**Date:** January 28, 2026  
+**System:** MongoDB + FAISS Vector Search with External Write Support
+
+---
+
+## 1. System Architecture (Your Design Explained Back)
+
+### 1.1 Core Design
+
+You've built a **dual-storage vector search system** with the following characteristics:
+
+- **MongoDB**: Source of truth (authoritative). Stores documents with:
+  - `_id`: MongoDB ObjectId (primary key)
+  - `text`: Document content
+  - `embedding`: Vector representation
+  - `faiss_id`: Integer ID for FAISS index
+  - `state`: State flag (`ACTIVE`, `DELETING`)
+  - `metadata`: Arbitrary metadata fields
+
+- **FAISS**: Derived index (materialized view). In-memory structure storing:
+  - Vectors indexed by integer `faiss_id`
+  - IndexIDMap wrapper for ID-based operations
+  - No persistence guarantees without explicit save
+
+- **In-Memory State**:
+  - `_faiss_to_mongo_id`: Mapping from FAISS ID → MongoDB ObjectId
+  - `_deleted_faiss_ids`: Set of deleted FAISS IDs available for reuse
+  - `_next_faiss_id`: Counter for new FAISS ID allocation
+
+### 1.2 Consistency Model (Current Implementation)
+
+**Eventual Consistency**: MongoDB leads, FAISS follows. You attempt to maintain consistency through:
+- State flags (`ACTIVE`, `DELETING`) as intent markers
+- Ordered operations (MongoDB first, then FAISS)
+- ID reuse mechanism for deleted FAISS IDs
+
+**Critical Assumption**: Operations are atomic within each storage layer but **not across layers**. This is where consistency breaks.
+
+---
+
+## 2. Critical Consistency Failures
+
+### 2.1 Insert Operation (`insert_texts`)
+
+**Current Flow:**
+```
+1. Generate embeddings
+2. Allocate/reuse FAISS IDs
+3. INSERT into MongoDB (line 556)
+4. ADD to FAISS index (line 559/561)
+5. UPDATE in-memory mapping (line 566)
+```
+
+**Failure Scenarios:**
+
+| Crash Point | State After Restart | Consequence |
+|-------------|---------------------|-------------|
+| After step 3 | MongoDB has docs, FAISS empty | Documents invisible to search |
+| After step 4 | FAISS has vectors, no mapping | Vectors searchable but cannot resolve to docs |
+| During step 5 | Partial mapping | Some documents permanently orphaned |
+
+**Specific Bug (Line 536):**
+```python
+self._next_faiss_id = start_index + remaining_length + 1  # OFF BY ONE!
+```
+Should be `start_index + remaining_length`. This causes ID gaps and eventual collision.
+
+**Race Condition:**
+If two inserts happen concurrently (e.g., via MongoDB Compass + your app), both calculate the same `start_index` from `max(self._faiss_to_mongo_id.keys())`, causing **duplicate FAISS IDs**.
+
+### 2.2 Delete Operation (`delete`)
+
+**Current Flow:**
+```
+1. Query docs to delete
+2. SET state='DELETING' in MongoDB (line 633)
+3. REMOVE from FAISS (line 638/641)
+4. DELETE from mapping (line 647)
+5. DELETE from MongoDB where state='DELETING' (line 649)
+```
+
+**Failure Scenarios:**
+
+| Crash Point | State After Restart | Consequence |
+|-------------|---------------------|-------------|
+| After step 2 | Docs marked DELETING, still in FAISS | Zombies appear in search results |
+| After step 3 | FAISS cleaned, docs still exist | Docs visible via MongoDB, invisible via search |
+| After step 4 | Mapping gone, docs + FAISS intact | Permanent inconsistency - vectors point nowhere |
+
+**Critical Bug:**
+Step 5 deletes **all** documents with `state='DELETING'`, not just the ones in this batch. If concurrent deletes occur, this causes **over-deletion**.
+
+**External Write Problem:**
+If a user deletes a document via MongoDB Compass:
+- MongoDB doc gone
+- FAISS vector remains (orphaned)
+- Mapping remains (points to non-existent doc)
+- Search returns null results
+
+### 2.3 Update Operation (`update`)
+
+**Current Flow (with `add_with_ids`):**
+```
+1. Query docs to update
+2. REMOVE from FAISS (line 714)
+3. ADD to FAISS with same IDs (line 715)
+4. UPDATE MongoDB bulk (line 761)
+```
+
+**Failure Scenarios:**
+
+| Crash Point | State After Restart | Consequence |
+|-------------|---------------------|-------------|
+| After step 2 | FAISS empty, old data in MongoDB | Documents invisible until reconciliation |
+| After step 3 | FAISS has new vectors, MongoDB has old | Embedding/text mismatch (returns wrong results) |
+
+**Non-Atomic Update:**
+Between steps 2-3, the index is in an **inconsistent state** where documents are briefly invisible. Under load, this creates visible search outages.
+
+### 2.4 Load/Save Operations
+
+**Critical Gaps:**
+
+1. **No Atomic Save**: `save_faiss` writes index and mapping separately (lines 411-413). If crash occurs between them, you get mismatched state.
+
+2. **No Validation on Load**: `load_faiss` doesn't verify that:
+   - FAISS index size matches mapping size
+   - MongoDB has all referenced documents
+   - `_deleted_faiss_ids` is persisted (it's not!)
+
+3. **Missing Checkpoint Marker**: No way to know if a save completed successfully.
+
+---
+
+## 3. External Write Handling (MongoDB Compass)
+
+### 3.1 Current Vulnerabilities
+
+Your system has **zero protection** against external writes. Examples:
+
+**Insert via Compass:**
+- User adds doc without `faiss_id` field
+- Your code crashes trying to build mapping (line 581: `int(doc['faiss_id'])`)
+
+**Delete via Compass:**
+- Doc removed, FAISS vector orphaned
+- Search returns null documents
+
+**Update via Compass:**
+- Text changed, embedding unchanged
+- Search returns documents with wrong content
+
+### 3.2 Detection Mechanisms Needed
+
+You need a **reconciliation process** that detects:
+
+1. **Orphaned FAISS vectors**: FAISS IDs that point to non-existent MongoDB docs
+2. **Orphaned MongoDB docs**: MongoDB docs without FAISS vectors
+3. **Embedding staleness**: Docs where `text` hash doesn't match `embedding` metadata
+
+---
+
+## 4. Robust Consistency Strategy
+
+### 4.1 Recommended Architecture: Write-Ahead Log (WAL)
+
+Introduce a **MongoDB-based operation log** to achieve crash safety:
+
+```python
+# New collection: operations_log
+{
+    "_id": ObjectId,
+    "operation": "INSERT" | "DELETE" | "UPDATE",
+    "timestamp": datetime,
+    "status": "PENDING" | "COMMITTED" | "FAILED",
+    "payload": {
+        "mongo_ids": [...],
+        "faiss_ids": [...],
+        "data": {...}  # Operation-specific
+    }
+}
+```
+
+**Modified Insert Flow:**
+```python
+def insert_texts_wal(texts, metadatas):
+    # 1. Write operation intent
+    log_entry = operations_log.insert_one({
+        "operation": "INSERT",
+        "status": "PENDING",
+        "payload": {"texts": texts, "metadatas": metadatas}
+    })
+    
+    try:
+        # 2. Allocate FAISS IDs (deterministic)
+        faiss_ids = allocate_faiss_ids(len(texts))
+        
+        # 3. Insert to MongoDB with state='INSERTING'
+        docs = [{
+            "text": t, "embedding": e, "metadata": m,
+            "faiss_id": fid, "state": "INSERTING"
+        } for ...]
+        result = collection.insert_many(docs)
+        
+        # 4. Update log with MongoDB IDs
+        operations_log.update_one(
+            {"_id": log_entry.inserted_id},
+            {"$set": {"payload.mongo_ids": result.inserted_ids}}
+        )
+        
+        # 5. Add to FAISS
+        faiss_index.add_with_ids(embeddings, faiss_ids)
+        
+        # 6. Update mapping
+        for fid, mid in zip(faiss_ids, result.inserted_ids):
+            faiss_to_mongo_id[fid] = mid
+        
+        # 7. Commit: Update docs to state='ACTIVE'
+        collection.update_many(
+            {"_id": {"$in": result.inserted_ids}},
+            {"$set": {"state": "ACTIVE"}}
+        )
+        
+        # 8. Mark operation complete
+        operations_log.update_one(
+            {"_id": log_entry.inserted_id},
+            {"$set": {"status": "COMMITTED"}}
+        )
+        
+    except Exception as e:
+        # Mark operation failed
+        operations_log.update_one(
+            {"_id": log_entry.inserted_id},
+            {"$set": {"status": "FAILED", "error": str(e)}}
+        )
+        # Cleanup handled by recovery process
+        raise
+```
+
+**Recovery on Startup:**
+```python
+def recover_from_wal():
+    pending_ops = operations_log.find({"status": "PENDING"})
+    
+    for op in pending_ops:
+        if op["operation"] == "INSERT":
+            recover_insert(op)
+        elif op["operation"] == "DELETE":
+            recover_delete(op)
+        elif op["operation"] == "UPDATE":
+            recover_update(op)
+
+def recover_insert(op):
+    # Find docs in INSERTING state
+    inserting_docs = collection.find({
+        "_id": {"$in": op["payload"]["mongo_ids"]},
+        "state": "INSERTING"
+    })
+    
+    if inserting_docs:
+        # Complete the operation
+        for doc in inserting_docs:
+            faiss_index.add_with_ids(
+                np.array([doc["embedding"]]), 
+                np.array([doc["faiss_id"]])
+            )
+            faiss_to_mongo_id[doc["faiss_id"]] = doc["_id"]
+        
+        # Commit
+        collection.update_many(
+            {"_id": {"$in": op["payload"]["mongo_ids"]}},
+            {"$set": {"state": "ACTIVE"}}
+        )
+        
+        operations_log.update_one(
+            {"_id": op["_id"]},
+            {"$set": {"status": "COMMITTED"}}
+        )
+    else:
+        # Operation never started, mark failed
+        operations_log.update_one(
+            {"_id": op["_id"]},
+            {"$set": {"status": "FAILED"}}
+        )
+```
+
+### 4.2 Idempotent Operations
+
+Make all operations **idempotent** so recovery can safely retry:
+
+**Insert Idempotency:**
+```python
+# Check if docs already exist before inserting
+existing = collection.find({"faiss_id": {"$in": faiss_ids}})
+if existing.count() > 0:
+    # Operation already completed
+    return existing.ids()
+```
+
+**Delete Idempotency:**
+```python
+# Use specific IDs, not state-based deletion
+collection.delete_many({"_id": {"$in": specific_ids}})
+# This is already idempotent - deleting non-existent docs is a no-op
+```
+
+**Update Idempotency:**
+```python
+# Use version numbers
+collection.update_one(
+    {"_id": doc_id, "version": current_version},
+    {"$set": {"text": new_text, "version": current_version + 1}}
+)
+# Only succeeds if version matches
+```
+
+### 4.3 Reconciliation Process
+
+Implement **periodic reconciliation** to detect drift:
+
+```python
+def reconcile():
+    """
+    Reconciles MongoDB and FAISS to detect inconsistencies.
+    Run this periodically (e.g., every hour) or on startup.
+    """
+    issues = {
+        "orphaned_faiss": [],      # FAISS IDs without MongoDB docs
+        "orphaned_mongo": [],      # MongoDB docs without FAISS vectors
+        "stale_embeddings": []     # Embeddings that don't match text
+    }
+    
+    # 1. Find orphaned FAISS vectors
+    mongo_doc_ids = set(collection.distinct("_id"))
+    for fid, mid in faiss_to_mongo_id.items():
+        if mid not in mongo_doc_ids:
+            issues["orphaned_faiss"].append(fid)
+    
+    # 2. Find orphaned MongoDB docs
+    active_docs = collection.find({"state": "ACTIVE"})
+    for doc in active_docs:
+        fid = doc.get("faiss_id")
+        if fid not in faiss_to_mongo_id:
+            issues["orphaned_mongo"].append(doc["_id"])
+    
+    # 3. Check FAISS index integrity
+    faiss_count = faiss_index.ntotal
+    mapping_count = len(faiss_to_mongo_id)
+    if faiss_count != mapping_count:
+        logger.error(f"FAISS count ({faiss_count}) != mapping count ({mapping_count})")
+    
+    return issues
+
+def repair_from_reconciliation(issues):
+    """
+    Repairs detected inconsistencies.
+    """
+    # Remove orphaned FAISS vectors
+    if issues["orphaned_faiss"]:
+        orphaned_ids = np.array(issues["orphaned_faiss"], dtype='int64')
+        if hasattr(faiss_index, 'remove_ids'):
+            faiss_index.remove_ids(orphaned_ids)
+        else:
+            deleted_faiss_ids.update(issues["orphaned_faiss"])
+        
+        for fid in issues["orphaned_faiss"]:
+            del faiss_to_mongo_id[fid]
+    
+    # Re-index orphaned MongoDB docs
+    if issues["orphaned_mongo"]:
+        docs = collection.find({"_id": {"$in": issues["orphaned_mongo"]}})
+        texts = [doc["text"] for doc in docs]
+        embeddings = embedder_model.embed_documents(texts)
+        
+        # Allocate new FAISS IDs
+        new_faiss_ids = allocate_faiss_ids(len(texts))
+        
+        # Add to FAISS
+        embeddings_np = np.array(embeddings, dtype='float32')
+        faiss_index.add_with_ids(embeddings_np, new_faiss_ids)
+        
+        # Update MongoDB
+        for mid, fid in zip(issues["orphaned_mongo"], new_faiss_ids):
+            collection.update_one(
+                {"_id": mid},
+                {"$set": {"faiss_id": int(fid)}}
+            )
+            faiss_to_mongo_id[fid] = mid
+```
+
+**Reconciliation Schedule:**
+- **On startup**: Always reconcile before accepting queries
+- **Periodic**: Every 1-6 hours depending on write volume
+- **After external writes**: If you detect Compass usage (e.g., via change streams)
+
+### 4.4 External Write Protection
+
+**Option 1: MongoDB Change Streams (Recommended)**
+
+```python
+def watch_external_changes():
+    """
+    Monitors MongoDB change streams for external modifications.
+    """
+    with collection.watch() as stream:
+        for change in stream:
+            if change['operationType'] == 'insert':
+                handle_external_insert(change['fullDocument'])
+            elif change['operationType'] == 'delete':
+                handle_external_delete(change['documentKey']['_id'])
+            elif change['operationType'] == 'update':
+                handle_external_update(change['documentKey']['_id'])
+
+def handle_external_insert(doc):
+    """
+    Handles documents inserted outside the application.
+    """
+    # Check if doc has required fields
+    if 'faiss_id' not in doc or 'embedding' not in doc:
+        logger.warning(f"External insert detected without FAISS data: {doc['_id']}")
+        # Trigger reconciliation
+        reconcile_single_doc(doc['_id'])
+
+def handle_external_delete(doc_id):
+    """
+    Handles external deletions.
+    """
+    # Find FAISS ID from mapping
+    faiss_ids_to_remove = [
+        fid for fid, mid in faiss_to_mongo_id.items() 
+        if mid == doc_id
+    ]
+    
+    if faiss_ids_to_remove:
+        logger.warning(f"External delete detected: {doc_id}")
+        # Remove from FAISS
+        for fid in faiss_ids_to_remove:
+            if hasattr(faiss_index, 'remove_ids'):
+                faiss_index.remove_ids(np.array([fid], dtype='int64'))
+            else:
+                deleted_faiss_ids.add(fid)
+            del faiss_to_mongo_id[fid]
+```
+
+**Option 2: Validation Layer**
+
+Add a validation function that checks every document before processing:
+
+```python
+def validate_document(doc):
+    """
+    Validates that a document has the required structure.
+    Returns True if valid, False if needs reconciliation.
+    """
+    required_fields = ['text', 'embedding', 'faiss_id', 'state']
+    
+    for field in required_fields:
+        if field not in doc:
+            return False
+    
+    # Check FAISS ID is in valid range
+    if doc['faiss_id'] not in faiss_to_mongo_id:
+        return False
+    
+    # Check mapping consistency
+    if faiss_to_mongo_id[doc['faiss_id']] != doc['_id']:
+        return False
+    
+    return True
+```
+
+**Option 3: Schema Validation (Prevention)**
+
+Add MongoDB schema validation to prevent invalid inserts:
+
+```python
+collection.command({
+    "collMod": collection.name,
+    "validator": {
+        "$jsonSchema": {
+            "bsonType": "object",
+            "required": ["text", "embedding", "faiss_id", "state"],
+            "properties": {
+                "text": {"bsonType": "string"},
+                "embedding": {"bsonType": "array"},
+                "faiss_id": {"bsonType": "int"},
+                "state": {"enum": ["ACTIVE", "INSERTING", "DELETING"]}
+            }
+        }
+    },
+    "validationAction": "error"  # Reject invalid inserts
+})
+```
+
+---
+
+## 5. Recommended Consistency Model
+
+### 5.1 Achievable Guarantees
+
+**Strong Consistency (Recommended):**
+
+**Guarantee:** After any write operation completes, subsequent reads will reflect that write.
+
+**Implementation:**
+- Use WAL pattern described above
+- Synchronous FAISS updates within same transaction boundary
+- Recovery process on startup
+- Read-after-write consistency for single-node deployments
+
+**Trade-offs:**
+- Higher write latency (~50-100ms additional overhead for logging)
+- More complex code
+- Requires periodic reconciliation
+
+**Realistic for Your Use Case:** Yes, because:
+- Single-node deployment (no distributed consensus needed)
+- Moderate write volume (university project scale)
+- FAISS updates are fast (in-memory)
+
+### 5.2 What's Over-Engineering
+
+**Avoid These:**
+
+1. **Distributed Transactions**: Your system is single-node. Don't add Kafka, distributed locks, or two-phase commit.
+
+2. **Real-Time Replication**: You don't need multiple FAISS replicas with Raft consensus.
+
+3. **Complex Versioning**: Simple version numbers are sufficient; don't build vector clocks or CRDT.
+
+4. **Streaming Updates**: Don't use change streams for every write; batch reconciliation is fine.
+
+### 5.3 What to Document as Guarantees
+
+**Explicit Guarantees:**
+
+✅ **After insert returns**: Document is searchable via FAISS  
+✅ **After delete returns**: Document is removed from search results  
+✅ **After update returns**: Search returns new content  
+✅ **After crash**: System recovers to consistent state within 30 seconds  
+✅ **After reconciliation**: Eventual consistency with MongoDB  
+
+**Non-Guarantees:**
+
+❌ **During operation**: Brief inconsistency window (<100ms)  
+❌ **External writes**: Not immediately reflected (reconciliation lag)  
+❌ **Concurrent writes**: Last-write-wins for same document  
+❌ **FAISS persistence**: Manual save required; not automatic  
+
+### 5.4 Consistency Model Classification
+
+Your system implements:
+
+**Current State:** 
+- **Read-Your-Writes Consistency** (violated)
+- **Eventual Consistency** (poorly implemented)
+
+**Recommended Target:**
+- **Strong Eventual Consistency**
+- **Causal Consistency** (for single-user sessions)
+
+---
+
+## 6. Concrete Implementation Improvements
+
+### 6.1 Required Data Fields
+
+**MongoDB Document Schema:**
+```python
+{
+    "_id": ObjectId,           # Existing
+    "text": str,               # Existing
+    "embedding": List[float],  # Existing
+    "faiss_id": int,           # Existing
+    "state": str,              # Existing - improve values
+    
+    # NEW FIELDS:
+    "version": int,            # For optimistic locking
+    "created_at": datetime,    # For debugging
+    "updated_at": datetime,    # For staleness detection
+    "text_hash": str,          # For detecting external changes
+    "embedding_model": str,    # For multi-model support
+    "operation_log_id": ObjectId  # Link to WAL entry
+}
+```
+
+**Improved State Values:**
+```python
+# Current: "ACTIVE", "DELETING"
+# Improved:
+STATE_PENDING_INSERT = "PENDING_INSERT"    # WAL logged, not in FAISS
+STATE_ACTIVE = "ACTIVE"                     # Fully inserted
+STATE_PENDING_UPDATE = "PENDING_UPDATE"     # Update in progress
+STATE_PENDING_DELETE = "PENDING_DELETE"     # Marked for deletion
+STATE_TOMBSTONE = "TOMBSTONE"               # Soft deleted (optional)
+```
+
+**Operations Log Schema:**
+```python
+{
+    "_id": ObjectId,
+    "operation": str,  # INSERT, DELETE, UPDATE
+    "status": str,     # PENDING, COMMITTED, FAILED
+    "timestamp": datetime,
+    "payload": {
+        "mongo_ids": List[ObjectId],
+        "faiss_ids": List[int],
+        "operation_data": dict  # Operation-specific
+    },
+    "error": str,      # If status=FAILED
+    "retry_count": int
+}
+```
+
+**In-Memory State (to persist):**
+```python
+# Save these to disk alongside FAISS index
+{
+    "faiss_to_mongo_id": Dict[int, ObjectId],
+    "deleted_faiss_ids": Set[int],
+    "next_faiss_id": int,
+    "last_reconciliation": datetime,
+    "checkpoint_version": int  # Increment on each save
+}
+```
+
+### 6.2 Reconciliation Queries
+
+**Query 1: Find Orphaned MongoDB Documents**
+```python
+# Documents with ACTIVE state but no FAISS vector
+def find_orphaned_mongo_docs():
+    pipeline = [
+        {"$match": {"state": "ACTIVE"}},
+        {"$project": {
+            "_id": 1,
+            "faiss_id": 1,
+            "exists_in_faiss": {
+                "$cond": {
+                    "if": {"$in": ["$faiss_id", list(faiss_to_mongo_id.keys())]},
+                    "then": True,
+                    "else": False
+                }
+            }
+        }},
+        {"$match": {"exists_in_faiss": False}}
+    ]
+    return list(collection.aggregate(pipeline))
+```
+
+**Query 2: Find Stale Embeddings**
+```python
+# Documents where text_hash doesn't match current text
+def find_stale_embeddings():
+    return collection.find({
+        "state": "ACTIVE",
+        "$expr": {
+            "$ne": [
+                "$text_hash",
+                {"$function": {
+                    "body": "function(text) { return hash(text); }",
+                    "args": ["$text"],
+                    "lang": "js"
+                }}
+            ]
+        }
+    })
+```
+
+**Query 3: Find Incomplete Operations**
+```python
+# Find documents stuck in transitional states
+def find_incomplete_operations():
+    transitional_states = [
+        "PENDING_INSERT", 
+        "PENDING_UPDATE", 
+        "PENDING_DELETE"
+    ]
+    
+    # Find old pending operations (>5 minutes)
+    cutoff = datetime.now() - timedelta(minutes=5)
+    
+    return collection.find({
+        "state": {"$in": transitional_states},
+        "updated_at": {"$lt": cutoff}
+    })
+```
+
+**Query 4: Find Mapping Inconsistencies**
+```python
+def find_mapping_inconsistencies():
+    """
+    Finds documents where MongoDB faiss_id doesn't match the mapping.
+    """
+    issues = []
+    
+    # Get all active documents
+    docs = collection.find({"state": "ACTIVE"}, {"_id": 1, "faiss_id": 1})
+    
+    for doc in docs:
+        fid = doc["faiss_id"]
+        mid = doc["_id"]
+        
+        # Check if mapping exists
+        if fid not in faiss_to_mongo_id:
+            issues.append({
+                "type": "missing_mapping",
+                "mongo_id": mid,
+                "faiss_id": fid
+            })
+        # Check if mapping points to correct document
+        elif faiss_to_mongo_id[fid] != mid:
+            issues.append({
+                "type": "incorrect_mapping",
+                "mongo_id": mid,
+                "faiss_id": fid,
+                "mapped_to": faiss_to_mongo_id[fid]
+            })
+    
+    return issues
+```
+
+### 6.3 Fixed Insert Implementation
+
+```python
+def insert_texts_robust(self, texts: List[str], metadatas: List[Dict]) -> List[ObjectId]:
+    """
+    Crash-safe insert with WAL pattern.
+    """
+    if not texts:
+        return []
+    
+    # 1. Create WAL entry
+    log_entry = self._operations_log.insert_one({
+        "operation": "INSERT",
+        "status": "PENDING",
+        "timestamp": datetime.now(),
+        "payload": {
+            "count": len(texts),
+            "text_hashes": [hashlib.md5(t.encode()).hexdigest() for t in texts]
+        }
+    })
+    log_id = log_entry.inserted_id
+    
+    try:
+        # 2. Generate embeddings
+        embeddings = self._embedder_model.embed_documents(texts)
+        embeddings_np = np.array(embeddings, dtype='float32')
+        
+        if self._faiss_config.get('metric') == 'cosine':
+            faiss.normalize_L2(embeddings_np)
+        
+        # 3. Allocate FAISS IDs (deterministic, idempotent)
+        faiss_ids = self._allocate_faiss_ids_deterministic(len(texts), log_id)
+        faiss_ids_np = np.array(faiss_ids, dtype='int64')
+        
+        # 4. Insert to MongoDB in PENDING_INSERT state
+        docs = []
+        for i, (text, metadata, embedding, fid) in enumerate(
+            zip(texts, metadatas, embeddings, faiss_ids)
+        ):
+            text_hash = hashlib.md5(text.encode()).hexdigest()
+            docs.append({
+                self._text_key: text,
+                self._embedding_key: embedding,
+                **metadata,
+                "faiss_id": int(fid),
+                "state": "PENDING_INSERT",
+                "version": 1,
+                "created_at": datetime.now(),
+                "updated_at": datetime.now(),
+                "text_hash": text_hash,
+                "operation_log_id": log_id
+            })
+        
+        result = self._collection.insert_many(docs, ordered=False)
+        mongo_ids = result.inserted_ids
+        
+        # 5. Update WAL with MongoDB IDs
+        self._operations_log.update_one(
+            {"_id": log_id},
+            {"$set": {
+                "payload.mongo_ids": [str(mid) for mid in mongo_ids],
+                "payload.faiss_ids": faiss_ids
+            }}
+        )
+        
+        # 6. Add to FAISS
+        if hasattr(self._faiss_index, 'add_with_ids'):
+            self._faiss_index.add_with_ids(embeddings_np, faiss_ids_np)
+        else:
+            self._faiss_index.add(embeddings_np)
+        
+        # 7. Update in-memory mapping
+        for fid, mid in zip(faiss_ids, mongo_ids):
+            self._faiss_to_mongo_id[int(fid)] = mid
+        
+        # 8. Commit: Update state to ACTIVE
+        self._collection.update_many(
+            {"_id": {"$in": mongo_ids}},
+            {"$set": {"state": "ACTIVE"}}
+        )
+        
+        # 9. Mark WAL operation complete
+        self._operations_log.update_one(
+            {"_id": log_id},
+            {"$set": {"status": "COMMITTED"}}
+        )
+        
+        logger.info(f"Successfully inserted {len(mongo_ids)} documents")
+        return mongo_ids
+        
+    except Exception as e:
+        # Mark operation failed
+        self._operations_log.update_one(
+            {"_id": log_id},
+            {"$set": {
+                "status": "FAILED",
+                "error": str(e),
+                "error_timestamp": datetime.now()
+            }}
+        )
+        logger.exception(f"Insert operation failed: {e}")
+        
+        # Cleanup: Remove any partially inserted docs
+        self._collection.delete_many({
+            "operation_log_id": log_id,
+            "state": "PENDING_INSERT"
+        })
+        
+        raise
+
+def _allocate_faiss_ids_deterministic(self, count: int, log_id: ObjectId) -> List[int]:
+    """
+    Allocates FAISS IDs deterministically based on log ID.
+    This makes allocation idempotent for recovery.
+    """
+    # Check if this operation already allocated IDs
+    existing_log = self._operations_log.find_one(
+        {"_id": log_id},
+        {"payload.faiss_ids": 1}
+    )
+    
+    if existing_log and "faiss_ids" in existing_log.get("payload", {}):
+        # Return previously allocated IDs
+        return existing_log["payload"]["faiss_ids"]
+    
+    # Allocate new IDs
+    faiss_ids = []
+    
+    # Reuse deleted IDs first
+    if hasattr(self._faiss_index, 'add_with_ids'):
+        while self._deleted_faiss_ids and len(faiss_ids) < count:
+            faiss_ids.append(self._deleted_faiss_ids.pop())
+    
+    # Allocate new IDs for remaining
+    remaining = count - len(faiss_ids)
+    if remaining > 0:
+        if self._faiss_to_mongo_id:
+            start_index = max(self._next_faiss_id, max(self._faiss_to_mongo_id.keys()) + 1)
+        else:
+            start_index = self._next_faiss_id
+        
+        new_ids = list(range(start_index, start_index + remaining))
+        faiss_ids.extend(new_ids)
+        self._next_faiss_id = start_index + remaining  # FIXED: removed +1
+    
+    return faiss_ids
+```
+
+### 6.4 Fixed Delete Implementation
+
+```python
+def delete_robust(
+    self,
+    query: Optional[Dict[str, Any]] = None,
+    ids: Optional[List[ObjectId]] = None
+) -> Dict[str, int]:
+    """
+    Crash-safe delete with WAL pattern.
+    """
+    if not query and not ids:
+        raise ValueError("Must provide either query or ids")
+    
+    # Build combined query
+    filters = []
+    if ids:
+        filters.append({"_id": {"$in": ids}})
+    if query:
+        filters.append(query)
+    
+    combined_query = {"$and": filters} if len(filters) > 1 else filters[0]
+    
+    # 1. Create WAL entry
+    log_entry = self._operations_log.insert_one({
+        "operation": "DELETE",
+        "status": "PENDING",
+        "timestamp": datetime.now(),
+        "payload": {"query": combined_query}
+    })
+    log_id = log_entry.inserted_id
+    
+    try:
+        # 2. Get documents to delete
+        faiss_ids_to_delete, mongo_ids_to_delete = self.queryfilter(combined_query)
+        
+        if not faiss_ids_to_delete:
+            self._operations_log.update_one(
+                {"_id": log_id},
+                {"$set": {"status": "COMMITTED", "payload.deleted_count": 0}}
+            )
+            return {"deleted_count": 0}
+        
+        # 3. Update WAL with specific IDs
+        self._operations_log.update_one(
+            {"_id": log_id},
+            {"$set": {
+                "payload.mongo_ids": [str(mid) for mid in mongo_ids_to_delete],
+                "payload.faiss_ids": faiss_ids_to_delete
+            }}
+        )
+        
+        # 4. Mark as PENDING_DELETE (intent to delete)
+        obj_mongo_ids = [ObjectId(mid) for mid in mongo_ids_to_delete]
+        self._collection.update_many(
+            {"_id": {"$in": obj_mongo_ids}},
+            {"$set": {
+                "state": "PENDING_DELETE",
+                "operation_log_id": log_id
+            }}
+        )
+        
+        # 5. Remove from FAISS
+        faiss_ids_np = np.array(faiss_ids_to_delete, dtype='int64')
+        if hasattr(self._faiss_index, 'remove_ids'):
+            self._faiss_index.remove_ids(faiss_ids_np)
+        else:
+            self._deleted_faiss_ids.update(faiss_ids_to_delete)
+            logger.warning("FAISS doesn't support remove_ids; marking as deleted")
+        
+        # 6. Remove from mapping
+        for fid in faiss_ids_to_delete:
+            if fid in self._faiss_to_mongo_id:
+                del self._faiss_to_mongo_id[fid]
+        
+        # 7. Hard delete from MongoDB (ONLY these specific documents)
+        delete_result = self._collection.delete_many({
+            "_id": {"$in": obj_mongo_ids},
+            "operation_log_id": log_id  # Safety: only delete from this operation
+        })
+        
+        # 8. Mark WAL operation complete
+        self._operations_log.update_one(
+            {"_id": log_id},
+            {"$set": {
+                "status": "COMMITTED",
+                "payload.deleted_count": delete_result.deleted_count
+            }}
+        )
+        
+        logger.info(f"Successfully deleted {delete_result.deleted_count} documents")
+        return {"deleted_count": delete_result.deleted_count}
+        
+    except Exception as e:
+        # Mark operation failed
+        self._operations_log.update_one(
+            {"_id": log_id},
+            {"$set": {
+                "status": "FAILED",
+                "error": str(e),
+                "error_timestamp": datetime.now()
+            }}
+        )
+        logger.exception(f"Delete operation failed: {e}")
+        
+        # Cleanup: Restore PENDING_DELETE documents to ACTIVE
+        self._collection.update_many(
+            {"operation_log_id": log_id, "state": "PENDING_DELETE"},
+            {"$set": {"state": "ACTIVE"}, "$unset": {"operation_log_id": ""}}
+        )
+        
+        raise
+```
+
+### 6.5 Atomic Save with Checkpointing
+
+```python
+def save_faiss_atomic(self, base_path: str):
+    """
+    Atomically saves FAISS index, mapping, and metadata.
+    Uses temporary files and atomic rename.
+    """
+    checkpoint_id = ObjectId()
+    
+    # Paths
+    index_path = f"{base_path}/faiss_index.bin"
+    mapping_path = f"{base_path}/id_mapping.bson"
+    metadata_path = f"{base_path}/metadata.bson"
+    checkpoint_path = f"{base_path}/checkpoint.txt"
+    
+    # Temporary paths
+    temp_index = f"{index_path}.tmp.{checkpoint_id}"
+    temp_mapping = f"{mapping_path}.tmp.{checkpoint_id}"
+    temp_metadata = f"{metadata_path}.tmp.{checkpoint_id}"
+    temp_checkpoint = f"{checkpoint_path}.tmp.{checkpoint_id}"
+    
+    try:
+        # 1. Write to temporary files
+        faiss.write_index(self._faiss_index, temp_index)
+        
+        with open(temp_mapping, 'wb') as f:
+            # Convert ObjectIds to strings for BSON
+            serializable_mapping = {
+                k: str(v) for k, v in self._faiss_to_mongo_id.items()
+            }
+            f.write(bson.encode(serializable_mapping))
+        
+        metadata = {
+            "checkpoint_id": str(checkpoint_id),
+            "timestamp": datetime.now(),
+            "faiss_index_size": self._faiss_index.ntotal,
+            "mapping_size": len(self._faiss_to_mongo_id),
+            "deleted_ids": list(self._deleted_faiss_ids),
+            "next_faiss_id": self._next_faiss_id,
+            "faiss_config": self._faiss_config
+        }
+        
+        with open(temp_metadata, 'wb') as f:
+            f.write(bson.encode(metadata))
+        
+        # 2. Write checkpoint marker LAST
+        with open(temp_checkpoint, 'w') as f:
+            f.write(str(checkpoint_id))
+        
+        # 3. Atomic rename (all or nothing)
+        os.rename(temp_index, index_path)
+        os.rename(temp_mapping, mapping_path)
+        os.rename(temp_metadata, metadata_path)
+        os.rename(temp_checkpoint, checkpoint_path)
+        
+        logger.info(f"Saved FAISS state with checkpoint {checkpoint_id}")
+        
+    except Exception as e:
+        # Cleanup temporary files
+        for temp_file in [temp_index, temp_mapping, temp_metadata, temp_checkpoint]:
+            if os.path.exists(temp_file):
+                os.remove(temp_file)
+        logger.exception(f"Failed to save FAISS state: {e}")
+        raise
+
+def load_faiss_atomic(self, base_path: str):
+    """
+    Loads FAISS index with validation.
+    """
+    index_path = f"{base_path}/faiss_index.bin"
+    mapping_path = f"{base_path}/id_mapping.bson"
+    metadata_path = f"{base_path}/metadata.bson"
+    checkpoint_path = f"{base_path}/checkpoint.txt"
+    
+    try:
+        # 1. Check checkpoint exists
+        if not os.path.exists(checkpoint_path):
+            raise FileNotFoundError("Checkpoint file missing; save may be incomplete")
+        
+        with open(checkpoint_path, 'r') as f:
+            checkpoint_id = f.read().strip()
+        
+        # 2. Load metadata
+        with open(metadata_path, 'rb') as f:
+            metadata = bson.decode(f.read())
+        
+        # 3. Validate checkpoint
+        if metadata["checkpoint_id"] != checkpoint_id:
+            raise ValueError("Checkpoint ID mismatch; data may be corrupted")
+        
+        # 4. Load FAISS index
+        self._faiss_index = faiss.read_index(index_path)
+        
+        # 5. Load mapping
+        with open(mapping_path, 'rb') as f:
+            serialized_mapping = bson.decode(f.read())
+            # Convert string IDs back to ObjectIds
+            self._faiss_to_mongo_id = {
+                int(k): ObjectId(v) for k, v in serialized_mapping.items()
+            }
+        
+        # 6. Restore metadata
+        self._deleted_faiss_ids = set(metadata["deleted_ids"])
+        self._next_faiss_id = metadata["next_faiss_id"]
+        
+        # 7. Validate sizes match
+        if self._faiss_index.ntotal != metadata["faiss_index_size"]:
+            raise ValueError(
+                f"FAISS index size mismatch: "
+                f"expected {metadata['faiss_index_size']}, "
+                f"got {self._faiss_index.ntotal}"
+            )
+        
+        if len(self._faiss_to_mongo_id) != metadata["mapping_size"]:
+            raise ValueError(
+                f"Mapping size mismatch: "
+                f"expected {metadata['mapping_size']}, "
+                f"got {len(self._faiss_to_mongo_id)}"
+            )
+        
+        logger.info(
+            f"Loaded FAISS state from checkpoint {checkpoint_id} "
+            f"({metadata['timestamp']})"
+        )
+        
+    except Exception as e:
+        logger.exception(f"Failed to load FAISS state: {e}")
+        raise
+```
+
+---
+
+## 7. Recovery Process
+
+### 7.1 Startup Recovery Procedure
+
+```python
+def startup_recovery(self):
+    """
+    Recovers system to consistent state on startup.
+    Must be called before accepting any queries.
+    """
+    logger.info("Starting crash recovery...")
+    
+    # 1. Load FAISS state
+    try:
+        self.load_faiss_atomic(self._faiss_index_path)
+    except Exception as e:
+        logger.warning(f"Failed to load FAISS state: {e}. Starting fresh.")
+        self._initialize_faiss_index()
+    
+    # 2. Recover incomplete operations from WAL
+    self._recover_from_wal()
+    
+    # 3. Reconcile MongoDB and FAISS
+    issues = self.reconcile()
+    if issues["orphaned_faiss"] or issues["orphaned_mongo"]:
+        logger.warning(f"Reconciliation found issues: {issues}")
+        self.repair_from_reconciliation(issues)
+    
+    # 4. Clean up old WAL entries
+    self._cleanup_wal(days=7)
+    
+    logger.info("Crash recovery complete")
+
+def _recover_from_wal(self):
+    """
+    Processes pending operations from WAL.
+    """
+    pending_ops = self._operations_log.find({
+        "status": "PENDING",
+        "timestamp": {"$gte": datetime.now() - timedelta(hours=24)}
+    }).sort("timestamp", 1)
+    
+    for op in pending_ops:
+        try:
+            if op["operation"] == "INSERT":
+                self._recover_insert(op)
+            elif op["operation"] == "DELETE":
+                self._recover_delete(op)
+            elif op["operation"] == "UPDATE":
+                self._recover_update(op)
+        except Exception as e:
+            logger.error(f"Failed to recover operation {op['_id']}: {e}")
+            self._operations_log.update_one(
+                {"_id": op["_id"]},
+                {"$set": {"status": "FAILED", "error": str(e)}}
+            )
+
+def _recover_insert(self, op):
+    """
+    Recovers incomplete insert operations.
+    """
+    payload = op["payload"]
+    
+    # Find docs in PENDING_INSERT state
+    mongo_ids = [ObjectId(mid) for mid in payload.get("mongo_ids", [])]
+    if not mongo_ids:
+        # Operation never reached MongoDB
+        self._operations_log.update_one(
+            {"_id": op["_id"]},
+            {"$set": {"status": "FAILED", "error": "No MongoDB IDs found"}}
+        )
+        return
+    
+    pending_docs = list(self._collection.find({
+        "_id": {"$in": mongo_ids},
+        "state": "PENDING_INSERT"
+    }))
+    
+    if not pending_docs:
+        # Already completed
+        self._operations_log.update_one(
+            {"_id": op["_id"]},
+            {"$set": {"status": "COMMITTED"}}
+        )
+        return
+    
+    # Complete the insertion to FAISS
+    for doc in pending_docs:
+        embedding = np.array([doc[self._embedding_key]], dtype='float32')
+        faiss_id = doc["faiss_id"]
+        
+        if hasattr(self._faiss_index, 'add_with_ids'):
+            self._faiss_index.add_with_ids(embedding, np.array([faiss_id], dtype='int64'))
+        else:
+            self._faiss_index.add(embedding)
+        
+        self._faiss_to_mongo_id[faiss_id] = doc["_id"]
+    
+    # Commit: Update state to ACTIVE
+    self._collection.update_many(
+        {"_id": {"$in": [doc["_id"] for doc in pending_docs]}},
+        {"$set": {"state": "ACTIVE"}}
+    )
+    
+    # Mark operation complete
+    self._operations_log.update_one(
+        {"_id": op["_id"]},
+        {"$set": {"status": "COMMITTED"}}
+    )
+    
+    logger.info(f"Recovered insert operation {op['_id']}: {len(pending_docs)} docs")
+
+def _recover_delete(self, op):
+    """
+    Recovers incomplete delete operations.
+    """
+    payload = op["payload"]
+    
+    # Find docs in PENDING_DELETE state
+    mongo_ids = [ObjectId(mid) for mid in payload.get("mongo_ids", [])]
+    if not mongo_ids:
+        self._operations_log.update_one(
+            {"_id": op["_id"]},
+            {"$set": {"status": "FAILED", "error": "No MongoDB IDs found"}}
+        )
+        return
+    
+    pending_docs = list(self._collection.find({
+        "_id": {"$in": mongo_ids},
+        "state": "PENDING_DELETE"
+    }))
+    
+    if not pending_docs:
+        # Already completed
+        self._operations_log.update_one(
+            {"_id": op["_id"]},
+            {"$set": {"status": "COMMITTED"}}
+        )
+        return
+    
+    # Complete the deletion
+    faiss_ids = [doc["faiss_id"] for doc in pending_docs]
+    
+    # Remove from FAISS
+    faiss_ids_np = np.array(faiss_ids, dtype='int64')
+    if hasattr(self._faiss_index, 'remove_ids'):
+        self._faiss_index.remove_ids(faiss_ids_np)
+    else:
+        self._deleted_faiss_ids.update(faiss_ids)
+    
+    # Remove from mapping
+    for fid in faiss_ids:
+        if fid in self._faiss_to_mongo_id:
+            del self._faiss_to_mongo_id[fid]
+    
+    # Hard delete from MongoDB
+    delete_result = self._collection.delete_many({
+        "_id": {"$in": [doc["_id"] for doc in pending_docs]}
+    })
+    
+    # Mark operation complete
+    self._operations_log.update_one(
+        {"_id": op["_id"]},
+        {"$set": {
+            "status": "COMMITTED",
+            "payload.deleted_count": delete_result.deleted_count
+        }}
+    )
+    
+    logger.info(f"Recovered delete operation {op['_id']}: {delete_result.deleted_count} docs")
+```
+
+---
+
+## 8. Testing Strategy
+
+### 8.1 Consistency Tests
+
+**Test 1: Crash During Insert**
+```python
+def test_crash_during_insert():
+    """
+    Simulates crash at different points during insert.
+    """
+    # Insert 100 documents
+    texts = [f"Document {i}" for i in range(100)]
+    
+    # Crash after MongoDB insert but before FAISS add
+    with patch.object(faiss, 'IndexIDMap.add_with_ids', side_effect=Exception("Simulated crash")):
+        with pytest.raises(Exception):
+            vectorstore.insert_texts(texts, [{}] * 100)
+    
+    # Restart and recover
+    vectorstore.startup_recovery()
+    
+    # Verify all documents either fully inserted or fully rolled back
+    active_docs = collection.count_documents({"state": "ACTIVE"})
+    pending_docs = collection.count_documents({"state": "PENDING_INSERT"})
+    
+    assert pending_docs == 0  # No stuck documents
+    assert active_docs == 100 or active_docs == 0  # All or nothing
+```
+
+**Test 2: External Insert**
+```python
+def test_external_insert():
+    """
+    Tests handling of documents inserted via MongoDB Compass.
+    """
+    # Simulate external insert (missing required fields)
+    external_doc = {
+        "text": "External document",
+        "embedding": [0.1] * 384  # Wrong format
+        # Missing: faiss_id, state
+    }
+    collection.insert_one(external_doc)
+    
+    # Reconcile
+    issues = vectorstore.reconcile()
+    
+    assert len(issues["orphaned_mongo"]) == 1
+    
+    # Repair
+    vectorstore.repair_from_reconciliation(issues)
+    
+    # Verify document now has FAISS ID and is searchable
+    doc = collection.find_one({"_id": external_doc["_id"]})
+    assert "faiss_id" in doc
+    assert doc["state"] == "ACTIVE"
+```
+
+**Test 3: Concurrent Deletes**
+```python
+def test_concurrent_deletes():
+    """
+    Tests that concurrent deletes don't cause over-deletion.
+    """
+    # Insert 100 documents
+    texts = [f"Document {i}" for i in range(100)]
+    ids = vectorstore.insert_texts(texts, [{}] * 100)
+    
+    # Delete first 50 concurrently with deleting last 50
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        future1 = executor.submit(vectorstore.delete, ids=ids[:50])
+        future2 = executor.submit(vectorstore.delete, ids=ids[50:])
+        
+        result1 = future1.result()
+        result2 = future2.result()
+    
+    # Verify exactly 100 documents deleted
+    assert result1["deleted_count"] + result2["deleted_count"] == 100
+    
+    # Verify none remain
+    remaining = collection.count_documents({"state": "ACTIVE"})
+    assert remaining == 0
+```
+
+---
+
+## 9. Summary of Recommendations
+
+### Priority 1 (Critical - Implement Immediately)
+
+1. **Fix FAISS ID allocation bug** (line 536): Remove `+1`
+2. **Add state-based consistency**: Use `PENDING_INSERT`, `PENDING_DELETE` states
+3. **Fix delete over-deletion**: Delete by specific IDs, not by state
+4. **Add reconciliation**: Run on startup and periodically
+5. **Add MongoDB schema validation**: Prevent invalid external inserts
+
+### Priority 2 (Important - Implement Soon)
+
+1. **Implement WAL pattern**: Add operations log collection
+2. **Add version numbers**: Enable optimistic locking
+3. **Implement atomic save**: Use checkpoint markers
+4. **Add text hashing**: Detect stale embeddings
+5. **Implement startup recovery**: Process pending operations
+
+### Priority 3 (Nice to Have - Future Enhancement)
+
+1. **Monitor with Change Streams**: Real-time external write detection
+2. **Add metrics**: Track reconciliation issues, lag
+3. **Implement soft deletes**: Use tombstones instead of hard deletes
+4. **Add operation retries**: Automatic retry for transient failures
+5. **Implement background reconciliation**: Continuous monitoring
+
+---
+
+## 10. What You're Doing Well
+
+Despite the consistency issues, your design has some good foundations:
+
+✅ **Clear separation**: MongoDB as source of truth, FAISS as derived index  
+✅ **State flags**: Already using `ACTIVE`/`DELETING` (just need improvement)  
+✅ **ID reuse**: Good idea to reuse deleted FAISS IDs  
+✅ **Batch operations**: Using `bulk_write` for efficiency  
+✅ **Logging**: Already have logging infrastructure  
+
+---
+
+## Final Verdict
+
+Your system is **fundamentally sound** but has **critical consistency gaps** that would cause data loss in production. The issues are fixable without a complete rewrite.
+
+**Recommended Path:**
+1. Week 1: Fix bugs + add reconciliation (Priority 1)
+2. Week 2: Implement WAL pattern (Priority 2)
+3. Week 3: Add monitoring + testing
+
+This gives you a production-grade system suitable for a university project or real deployment.

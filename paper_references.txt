@@ -1,0 +1,73 @@
+Devlin, J., Chang, M. W., Lee, K., & Toutanova, K. (2019). 
+BERT: Pre-training of deep bidirectional transformers for language understanding. 
+In Proceedings of the 2019 Conference of the North American Chapter of the Association for Computational Linguistics (pp. 4171-4186)
+1.This was used as it explains the embedder model BERT, which has been very useful for NLP as it creates strong embeddings that can be used for RAG, vector search etc
+powerfulmodern sentence embedder
+
+
+
+Johnson, J., Douze, M., & Jégou, H. (2019). Billion-scale similarity search with GPUs. IEEE Transactions on Big Data, 7(3), 535-547
+1. basically how to speed up vector search using GPU's, upgraded knn to work well with parallel tasts, so its optimized for GPU, this can be useful in vector search to enable quick searches (IVF)
+paper explain faiss architecture and why its so fast
+
+
+
+Kleppmann, M. (2017). Designing data-intensive applications: The big ideas behind reliable, scalable, and maintainable systems. O'Reilly Media.
+1. book on data consistency ,distributed systems,data pipeline architecture etc.
+helps understand the theory on large scale systems and prod level things
+
+
+
+Malkov, Y. A., & Yashunin, D. A. (2018). Efficient and robust approximate nearest neighbor search using hierarchical navigable small world graphs. IEEE Transactions on Pattern Analysis and Machine Intelligence, 42(4), 824-836.
+1. describes HNSW that i use in my VS (faiss) 
+
+
+
+Meta AI Research. (2024). FAISS: A library for efficient similarity search and clustering of dense vectors
+2. FAISS code and documentation etc , helpful in understanding how to use and what it is about and stuff
+
+
+
+Mikolov, T., Chen, K., Corrado, G., & Dean, J. (2013). Efficient estimation of word representations in vector space. arXiv preprint arXiv:1301.378
+1. imp paper on vector embeddings, word embeddings . Helps understand evolution of embeddings
+
+
+
+MongoDB Inc. (2023). MongoDB Atlas Vector Search documentation. Retrieved from https://www.mongodb.com/docs/atlas/atlas-vector-search/
+1. mongodb atlas vs docs to understand the system and try to build it in mostly the same way
+
+
+
+Pennington, J., Socher, R., & Manning, C. D. (2014). GloVe: Global vectors for word representation. In Proceedings of the 2014 Conference on Empirical Methods in Natural Language Processing (pp. 1532-1543).
+1. global matrix factorization, basically performance optimizing and allowing creation of bettern understanding of a sentence .
+helps models understand sentence better and allow us to capture bascially the meaning of whats written.
+
+
+
+Reimers, N., & Gurevych, I. (2019). Sentence-BERT: Sentence embeddings using siamese BERT-networks. In Proceedings of the 2019 Conference on Empirical Methods in Natural Language Processing (pp. 3982-3992)
+1. makes Bert more efficient for senttence embeddings
+MASSIVELY INCREASE PERFORMANCE OF GETTING SENTENCE embeddings
+
+
+10.
+Vogels, W. (2009). Eventually consistent. Communications of the ACM, 52(1), 40-44.
+1. eventual consistency in distributed syustems and prod sys. consistency stuff
+
+
+11.Vaswani, A., Shazeer, N., Parmar, N., Uszkoreit, J., Jones, L., Gomez, A. N., ... & Polosukhin, I. (2017). Attention is all you need. In Advances in Neural Information Processing Systems (pp. 5998-6008).
+12.Lewis, P., Perez, E., Piktus, A., Petroni, F., Karpukhin, V., Goyal, N., ... & Kiela, D. (2020). Retrieval-augmented generation for knowledge-intensive NLP tasks. In Advances in Neural Information Processing Systems, 33, 9459-9474.
+13.Guo, R., Sun, P., Lindgren, E., Geng, Q., Simcha, D., Chern, F., & Kumar, S. (2020). Accelerating large-scale inference with anisotropic vector quantization. In International Conference on Machine Learning (pp. 3887-3896). PMLR.
+14.Wang, M., Xu, X., Yue, Q., & Wang, Y. (2021). A comprehensive survey and experimental comparison of graph-based approximate nearest neighbor search. Proceedings of the VLDB Endowment, 14(11), 1964-1978.
+15.Douze, M., Guzhva, A., Deng, C., Johnson, J., Szilvasy, G., Mazaré, P. E., ... & Jégou, H. (2024). The Faiss library. arXiv preprint arXiv:2401.08281.
+16.Ramírez, R. (2020). Python microservices development: Build efficient and lightweight microservices using the Python tooling ecosystem. Packt Publishing.
+17.Ramírez, S. (2021). FastAPI: Modern Python web framework. Retrieved January 30, 2026, from https://fastapi.tiangolo.com
+18.Banks, A., & Porcello, E. (2020). Learning React: Modern patterns for developing React apps (2nd ed.). O'Reilly Media.
+19.Wieruch, R. (2023). The road to React: Your journey to master plain yet pragmatic React.js. Leanpub.
+20.MongoDB Inc. (2024). PyMongo documentation. Retrieved January 30, 2026, from https://pymongo.readthedocs.io
+21.Bradshaw, S., Brazil, E., & Chodorow, K. (2019). MongoDB: The definitive guide (3rd ed.). O'Reilly Media.
+22.Gray, J., & Reuter, A. (1992). Transaction processing: Concepts and techniques. Morgan Kaufmann.
+23.Bailis, P., Davidson, A., Fekete, A., Ghodsi, A., Hellerstein, J. M., & Stoica, I. (2013). Highly available transactions: Virtues and limitations. Proceedings of the VLDB Endowment, 7(3), 181-192.
+24.Helland, P. (2015). Immutability changes everything. Communications of the ACM, 59(1), 64-70.
+25.Ongaro, D., & Ousterhout, J. (2014). In search of an understandable consensus algorithm. In 2014 USENIX Annual Technical Conference (pp. 305-319).
+26.Tanenbaum, A. S., & Van Steen, M. (2017). Distributed systems: Principles and paradigms (3rd ed.). Pearson.
+27.Jégou, H., Douze, M., & Schmid, C. (2010). Product quantization for nearest neighbor search. IEEE Transactions on Pattern Analysis and Machine Intelligence, 33(1), 117-128.

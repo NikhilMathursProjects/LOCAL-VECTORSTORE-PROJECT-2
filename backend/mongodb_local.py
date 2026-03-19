@@ -1,69 +1,4 @@
-#--------VERSION 1--------
-#This version will only have the 'flat' and 'hnsw' index_types with all 3 metrics (euclidean,dot,cosine)
-"""
-FAISS Index types:
-    Flat
-    HNSW
-
-by now ive made a class that holds this info:
-    collection: Collection[MongoDBDocumentType],
-    embedder_model: Embeddings,
-    *,
-    index_name:str='default',
-    text_key:str='text',
-    embedding_key:str='embedding',
-    faiss_config: Optional[Dict[str, Any]] = None,
-    faiss_index_path: Optional[str] = None,
-    faiss_id_map_path: Optional[str] = None,
-    self._faiss_index = None #faiss index
-    self._faiss_to_mongo_id = {} #id mapping dict
-    self._deleted_faiss_ids=set() #all deleted ids dict
-    self._next_faiss_id:int=1 #helper variable for data insertion
-
-so i have these functions:
-    _initialize_faiss_index():
-            Gets the dimensions from a sample embedding
-            Then get the metric,index type and check if metric exists as a possibility in the faiss_creator and same for index type 
-            Then i get the index params and for each param i check if its valid, if not it raises ValueError
-            Once all params validated i assign the classes faiss index (_faiss_index) to the faiss creator with metric index type and param
-
-    load_faiss(index_path,id_map_path):
-            tries to read the faiss index from disk using faiss.read_index
-            Opens the path to id mapping using bson and assigns it to (_faiss_to_mongo_id) and logs it as successfully done
-            Otherwise there is an exception
-
-    save_faiss(index_path,id_map_path):
-            tried to write the faiss index to index path using faiss.write_index
-            Then opens the filepath with bson and dumps the mongo to faiss ids and logs success
-            otherwise an exception which gets logged
-
-    from_connection_string: 
-    add_texts: that batches text,metadata and uses helper func insert_texts to ins data once text is encoded into the embedding
-    insert_texts: that inserts the text,metadata and embedding into the collection and faiss index
-    _get_all_embeddings: that gets all the embeddings from the collection for training
-    queryfilter: that gets the faiss ids and mongo ids for a given query filter
-    delete: 
-            All this essentially does is takes a query
-            gets the mongo and faiss ids related to the query, converts the faiss ids into an np array
-            Then if we can completely remove the id with 'remove_ids' we do that, else just add the id into the deleted faiss ids set
-            Then for all faiss ids to delete, we jus del from the mapping and completely delete all data related to that query
-
-            so if we dont have the remove with ids, then we have data in the deleted faiss ids set
-            So that when im adding data to the db, it will take the deleted faiss id set, make new faiss ids and then for every data item to be inserted,
-            it will insert the data along with 'faiss_id': faiss_ids[i]
-            So that the faiss ids will be re usable.
-
-            IN DELETE FUNCTION, THERE WILL BE NO MONGO TO ID MAPPING FOR THE DELETED FAISS IDS 
-            UNTIL WE RE ADD IT WITH A NEW ID
-
-    update: that updates the documents with the query filter with new text and/or metadata
-    similarity_search_with_score: that performs similarity search with score for top k* something results since im not retraining the index for every chnge
-    ,
-
-"""
-
 from __future__ import annotations
-
 import logging
 from typing import (
     TYPE_CHECKING,
@@ -78,34 +13,35 @@ from typing import (
     TypeVar,
     Union,
 )
-
-import numpy as np
-try:
-    import faiss
-    FAISS_AVAILABLE = True
-except ImportError:
-    FAISS_AVAILABLE = False
-
-try:
-    import bson
-    from bson import ObjectId
-    BSON_AVAILABLE=True
-except ImportError:
-    BSON_AVAILABLE=False
 import os
+import json
+import uuid
+import math
+import faiss
+import datetime
+import numpy as np
+from bson import BSON
+from pathlib import Path
 from pymongo import UpdateOne
+from datetime import datetime
+from bson import ObjectId,encode
 
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
 from langchain_core.vectorstores import VectorStore
 
+from core.wal.wal_manager_binary import WALManager
+from core.events.event_emitter import EventEmitter
+from core.events.decorators import traced_operation,traced_step
+from core.metadata.metadata_manager import MetadataManager
+from core.metadata.snapshot_manager import SnapshotManager
+# from wal_timer import wal_tracer
+
 if TYPE_CHECKING:
     from pymongo.collection import Collection
 
 MongoDBDocumentType = TypeVar("MongoDBDocumentType", bound=Dict[str, Any])
-
 logger = logging.getLogger(__name__)
-
 DEFAULT_INSERT_BATCH_SIZE = 100
 
 #FAISS index creation helper functions
@@ -128,29 +64,6 @@ def euclid_hnsw_faiss(
     index = faiss.IndexIDMap(index)
     return index
 
-# def euclid_ivf(dimensions, clusters=100):
-#     """Returns an IVF index with Euclidean distance (untrained)."""
-#     quantizer = faiss.IndexFlatL2(dimensions)
-#     return faiss.IndexIVFFlat(quantizer, dimensions, clusters, faiss.METRIC_L2)
-
-# def euclid_ivf_pq(dimensions, clusters=100, m=8, nbits=8):
-#     """Returns an IVFPQ index with Euclidean distance (untrained)."""
-#     quantizer = faiss.IndexFlatL2(dimensions)
-#     return faiss.IndexIVFPQ(quantizer, dimensions, clusters, m, nbits, faiss.METRIC_L2)
-
-# def euclid_ivf_pq_hnsw(dimensions, clusters=100, m=8, nbits=8, neighbours=32):
-#     """Returns an IVFPQ index with HNSW quantizer (Euclidean distance)."""
-#     quantizer = faiss.IndexHNSWFlat(dimensions, neighbours, faiss.METRIC_L2)
-#     return faiss.IndexIVFPQ(quantizer, dimensions, clusters, m, nbits, faiss.METRIC_L2)
-
-# def euclid_ann_faiss(dimensions, clusters=100, neighbours=32, m=8, nbits=8):
-#     """
-#     Returns a 'best-effort' ANN index using IVFPQ + HNSW (Euclidean).
-#     This can be your default ANN choice.
-#     """
-#     quantizer = faiss.IndexHNSWFlat(dimensions, neighbours, faiss.METRIC_L2)
-#     return faiss.IndexIVFPQ(quantizer, dimensions, clusters, m, nbits, faiss.METRIC_L2)
-
 def dot_flat_faiss(dimensions,*kwargs:Any):
     """Returns a FAISS Flat index with Dot Product (exact search)."""
     index=faiss.IndexFlat(dimensions, faiss.METRIC_INNER_PRODUCT)
@@ -169,21 +82,6 @@ def dot_hnsw_faiss(
     index.hnsw.efConstruction = efConstruction
     index = faiss.IndexIDMap(index)
     return index
-
-# def dot_ivf(dimensions, clusters=100):
-#     """Returns an IVF index with Dot Product (untrained)."""
-#     quantizer = faiss.IndexFlat(dimensions, faiss.METRIC_INNER_PRODUCT)
-#     return faiss.IndexIVFFlat(quantizer, dimensions, clusters, faiss.METRIC_INNER_PRODUCT)
-
-# def dot_ivf_pq(dimensions, clusters=100, m=8, nbits=8):
-#     """Returns an IVFPQ index with Dot Product (untrained)."""
-#     quantizer = faiss.IndexFlat(dimensions, faiss.METRIC_INNER_PRODUCT)
-#     return faiss.IndexIVFPQ(quantizer, dimensions, clusters, m, nbits, faiss.METRIC_INNER_PRODUCT)
-
-# def dot_ann_faiss(dimensions, clusters=100, neighbours=32, m=8, nbits=8):
-#     """Returns an ANN index using IVFPQ + HNSW with Dot Product."""
-#     quantizer = faiss.IndexHNSWFlat(dimensions, neighbours, faiss.METRIC_INNER_PRODUCT)
-#     return faiss.IndexIVFPQ(quantizer, dimensions, clusters, m, nbits, faiss.METRIC_INNER_PRODUCT)
 
 def cosine_flat_faiss(dimensions,**kwargs:Any):
     """Returns a FAISS Flat index with Cosine similarity (via inner product)."""
@@ -204,83 +102,36 @@ def cosine_hnsw_faiss(
     index = faiss.IndexIDMap(index)
     return index
 
-# def cosine_ivf(dimensions, clusters=100):
-#     """Returns an IVF index with Cosine similarity (untrained)."""
-#     quantizer = faiss.IndexFlat(dimensions, faiss.METRIC_INNER_PRODUCT)
-#     return faiss.IndexIVFFlat(quantizer, dimensions, clusters, faiss.METRIC_INNER_PRODUCT)
-
-# def cosine_ivf_pq(dimensions, clusters=100, m=8, nbits=8):
-#     """Returns an IVFPQ index with Cosine similarity (untrained)."""
-#     quantizer = faiss.IndexFlat(dimensions, faiss.METRIC_INNER_PRODUCT)
-#     return faiss.IndexIVFPQ(quantizer, dimensions, clusters, m, nbits, faiss.METRIC_INNER_PRODUCT)
-
-# def cosine_ann_faiss(dimensions, clusters=100, neighbours=32, m=8, nbits=8):
-#     """Returns an ANN index using IVFPQ + HNSW with Cosine similarity."""
-#     quantizer = faiss.IndexHNSWFlat(dimensions, neighbours, faiss.METRIC_INNER_PRODUCT)
-#     return faiss.IndexIVFPQ(quantizer, dimensions, clusters, m, nbits, faiss.METRIC_INNER_PRODUCT)
-
 # FAISS index map
 faiss_creator = {
     'euclidean': {
         'flat': euclid_flat_faiss,
         'hnsw': euclid_hnsw_faiss,
-        # 'ivf': euclid_ivf,
-        # 'ivf_pq': euclid_ivf_pq,
-        # 'ivf_pq_hnsw': euclid_ivf_pq_hnsw,
-        # 'ann': euclid_ann_faiss
     },
     'dot': {
         'flat': dot_flat_faiss,
         'hnsw': dot_hnsw_faiss,
-        # 'ivf': dot_ivf,
-        # 'ivf_pq': dot_ivf_pq,
-        # 'ann': dot_ann_faiss
     },
     'cosine': {
         'flat': cosine_flat_faiss,
         'hnsw': cosine_hnsw_faiss,
-        # 'ivf': cosine_ivf,
-        # 'ivf_pq': cosine_ivf_pq,
-        # 'ann': cosine_ann_faiss
     }
 }
 
 valid_params=['metric','index_type','index_params','efSearch','efConstruction','neighbours','dimensions']
-
 def is_param_valid(param:str)->bool:
     if param in valid_params:
         return True
     return False
 
-
-def dependable_faiss_import(no_avx2: Optional[bool] = None) -> Any:
-    """
-    Import faiss if available, otherwise raise error.
-    If FAISS_NO_AVX2 environment variable is set, it will be considered
-    to load FAISS with no AVX2 optimization.
-
-    Args:
-        no_avx2: Load FAISS strictly with no AVX2 optimization so that the vectorstore is portable and compatible with other devices.
-    """
-    if no_avx2 is None and "FAISS_NO_AVX2" in os.environ:
-        no_avx2 = bool(os.getenv("FAISS_NO_AVX2"))
-
-    try:
-        if no_avx2:
-            from faiss import swigfaiss as faiss
-        else:
-            import faiss
-    except ImportError:
-        raise ImportError(
-            "Could not import faiss python package. "
-            "Please install it with `pip install faiss-gpu` (for CUDA supported GPU) "
-            "or `pip install faiss-cpu` (depending on Python version)."
-        )
-    return faiss
+def convert_to_ObjectId(ids:Optional[List[str]]=None)->List[ObjectId]:
+    if not ids:
+        return None
+    object_ids=list(map(ObjectId,ids))
+    return object_ids
 
 class MongoDBLocalVectorSearch(VectorStore):
     """`MongoDB Local Vector Search` vector store.
-
     To use, install:
     - the ``pymongo`` python package
     - the ``bson`` python package
@@ -302,18 +153,19 @@ class MongoDBLocalVectorSearch(VectorStore):
         ..
 
     This vector store will enable a developer to simulate Atlas vector store in their local testing server. """
+
+    @traced_operation("initialize VS class")
     def __init__(
             self,
+            index_id, #uuid /ObjectId
             collection: Collection[MongoDBDocumentType],
-            embedder_model: Embeddings,
+            embedder_model: Optional[Embeddings] = None,
             *,
             index_name:str='default',
             text_key:str='text',
             embedding_key:str='embedding',
             faiss_config: Optional[Dict[str, Any]] = None,
-            faiss_index_path: Optional[str] = None,
-            faiss_id_map_path: Optional[str] = None,
-            # ivf_train_delay:int=DEFAULT_INSERT_BATCH_SIZE,
+            **kwargs
     ):
         """Args:
             collection: The MongoDB collection that we add data to.
@@ -324,6 +176,7 @@ class MongoDBLocalVectorSearch(VectorStore):
             faiss_config: FAISS configuration('metric': The similarity score to use, 'index_type': The type of FAISS index to use)
             next_faiss_id
         """
+        self._index_id=index_id
         self._collection=collection
         self._embedder_model=embedder_model
         self._index_name=index_name
@@ -333,22 +186,86 @@ class MongoDBLocalVectorSearch(VectorStore):
             'metric': 'euclidean',
             'index_type': 'hnsw'
         }
-        # self._ivf_train_delay=ivf_train_delay
-        
+        self._dimensions=kwargs.get("dimensions",364)
         #Initializes the index to none and the faiss_to_mongo id mapping to an empty dict
         self._faiss_index: Any = None #faiss index
         self._faiss_to_mongo_id: Dict[str|Any] = {} #id mapping dict
         self._deleted_faiss_ids: int=set() #all deleted ids dict
-        self._next_faiss_id: int=1 #helper variable for data insertion
-        # self._total_embeddings:int=0 #helper for ivf training
+        self._next_faiss_id: int=0 #helper variable for data insertion
+        self._index_metadata:Dict={
+            "next_faiss_id":self._next_faiss_id,
+            "faiss_config":self._faiss_config
+        }
 
-        #loads or inits a faiss index
-        if faiss_index_path and faiss_id_map_path:
-            self.load_faiss(faiss_index_path, faiss_id_map_path)
+        # self._total_embeddings:int=0 #helper for ivf training
+        self.db = self._collection.database
+        self.db_name=self.db.name
+        self.coll_name=self._collection.name
+
+        #for visibility and debugging
+        oplog_file_name=f"oplog_{self.db.name}_{self._collection.name}_{self._index_id}.jsonl"
+        self.oplog_dir=Path(f"logs/operation_logs")
+        self.oplog_dir.mkdir(parents=True,exist_ok=True)
+
+        self.syslog_file = "logs/system_logs/syslog.jsonl"
+        self.oplog_file="logs/operation_logs/"+oplog_file_name
+
+        #init components
+        self.events = EventEmitter()
+        self.metadata = MetadataManager()
+
+        #for WAL
+        wal_path = f"logs/wal/{self.db_name}_{self.coll_name}_{self._index_id}.wal"
+        self.wal = WALManager(wal_path, buffer_size=5)
+
+        #for recovery
+
+        
+        if not self._embedder_model:
+            self._no_embedder_init_faiss_index(dimensions=self._dimensions)
         else:
             self._initialize_faiss_index()
 
+        #for snapshot [persistence]
+        self.snapshot_dir=f"snapshots/snapshot_{self.db.name}_{self._collection.name}_{self._index_id}"
+        self.snapshot_manager=SnapshotManager(
+            snapshot_dir=self.snapshot_dir,
+            wal=self.wal,
+            dbname=self.db_name,
+            collname=self.coll_name,
+            index_id=index_id,
+            faiss_index=self._faiss_index,
+            faiss_to_mongo_id=self._faiss_to_mongo_id,
+            deleted_ids_set=self._deleted_faiss_ids,
+            index_metadata=self._index_metadata
+        )
+
+
     
+    # @traced_operation
+    def _no_embedder_init_faiss_index(self,dimensions:int=364):
+        """
+        init when no embedder model provided
+        """
+        #Gets the metric,index_type from the config
+        metric=self._faiss_config.get('metric','cosine')
+        index_type=self._faiss_config.get('index_type','flat')
+
+        if metric not in faiss_creator or index_type not in faiss_creator[metric]:
+            raise ValueError(f"Unsupported Faiss metric:{metric} or index_type: {index_type}")
+        
+        index_params=self._faiss_config.get('index_params',{})
+
+        #removing duplicate dimensions
+        params_copy=dict(index_params)
+        params_copy.pop('dimensions',None)
+
+        for param in params_copy:
+            if not is_param_valid(param):
+                raise ValueError(f"Invalid FAISS parameter: {param}. Valid parameters are: {valid_params}")
+        self._faiss_index=faiss_creator[metric][index_type](dimensions,**params_copy)
+
+    @traced_operation("initialize faiss index")
     def _initialize_faiss_index(self):
         """
         Initializes the FAISS index based on the current configuration(faiss_config)
@@ -374,45 +291,52 @@ class MongoDBLocalVectorSearch(VectorStore):
         self._faiss_index=faiss_creator[metric][index_type](dimensions,**params_copy)
         # self._requires_training = 'ivf' in index_type
 
+    @traced_operation("loading recent snapshot")
     def load_faiss(
             self,
-            index_path:str,
-            id_map_path:str
     ):
         """
         Loads the faiss index to the class variable and the id mapping from disk.
         """
-        try:
-            # self._faiss_index=faiss.read(index_path)
-            self._faiss_index=faiss.read_index(index_path)
-            with open(id_map_path,'rb') as f:
-                self._faiss_to_mongo_id = bson.decode(f.read())
-            logger.info(f"Loaded FAISS index from {index_path} and id_mapping from {id_map_path}")
-        except Exception as e:
-            logger.exception(f"Failed to load FAISS index error:{e}")
-            raise
+        print("loading!!")
+        snapshot_data=self.snapshot_manager.load_recent_snapshot()
+        if "error" in snapshot_data:
+            return {"error":snapshot_data["error"]}
+        self._faiss_index=snapshot_data["faiss_index"]
+        self._faiss_to_mongo_id=snapshot_data["faiss_to_mongo_id"]
+        self._deleted_faiss_ids=snapshot_data["deleted_ids"]
+        self._next_faiss_id=snapshot_data["next_faiss_id"]
+        snapshot_id=snapshot_data["snapshot_id"]
+        return {"success":f"snapshot {snapshot_id} loaded"}
     
+    
+    @traced_operation("creating snapshot")
     def save_faiss(
             self,
-            index_path:str,
-            id_map_path:str
     ):
         """Saves FAISS index and id mapping to disk.
         """
-        try: 
-            # faiss.write(self._faiss_index,index_path)
-            faiss.write_index(self._faiss_index,index_path)
-            with open(id_map_path,'wb') as f:
-                f.write(bson.encode(self._faiss_to_mongo_id))
-            logger.info(f"Saved FAISS index to {index_path} and id mapping to {id_map_path}")
-        except Exception as e:
-            logger.exception(f"Unable to save FAISS index at {index_path} and id mapping at {id_map_path} with error: {e}")
-            raise
-     
+        create_snapshot_data=self.snapshot_manager.create_snapshot(
+            faiss_index=self._faiss_index,
+            faiss_to_mongo_id=self._faiss_to_mongo_id,
+            deleted_ids_set=self._deleted_faiss_ids,
+            index_metadata={
+                "next_faiss_id":self._next_faiss_id,
+                "faiss_config":self._faiss_config
+            }
+        )
+        
+        if "error" in create_snapshot_data:
+            return create_snapshot_data["error"]
+        self.wal.checkpoint(
+            snapshot_record=create_snapshot_data
+        )
+        return create_snapshot_data
+
     @property
     def embedder(self)->Embeddings:
         return self._embedder_model
-    
+
     @classmethod
     def from_connection_string(
         cls,
@@ -454,10 +378,12 @@ class MongoDBLocalVectorSearch(VectorStore):
 
     #im thinking that instead of updating on every batch of data inserted,
     #ill just update(train) the faiss ivf index at the end of all inserts
+    @traced_operation("adding texts")
     def add_texts(
             self,
             texts:Iterable[str],
             metadatas:Optional[List[Dict[str,Any]]]=None,
+            updating:bool = False,
             **kwargs:Any
     )->List:
         """ This helps batch insertion of text
@@ -471,24 +397,31 @@ class MongoDBLocalVectorSearch(VectorStore):
 
             Returns:
                 List of ids from adding the texts into the vectorstore.
-        """        
-        batch_size=kwargs.get('batch_size',DEFAULT_INSERT_BATCH_SIZE)
+        """ 
+        operation_id = f"op_insert_{uuid.uuid4().hex[:8]}"
+        if not updating:
+            self.wal.begin_transaction(operation_id=operation_id)
+
+        batch_size=max(100, math.ceil(len(texts) // 100))
         _metadatas:Union[List|Generator]=metadatas or [{} for _ in texts]
         text_batch=[]
         metadata_batch=[]
         result_ids=[]
+        total_batches=math.ceil(len(texts)/batch_size)
+        batch_number=0
         for i,(text,metadata) in enumerate(zip(texts,_metadatas)):
             # self._total_embeddings+=1
             text_batch.append(text)
             metadata_batch.append(metadata)
             if (i+1) % batch_size==0:
                 # self._requires_training= 'ivf' in self._faiss_config.get('index_type','flat')
-                result_ids.extend(self.insert_texts(texts=text_batch,metadatas=metadata_batch))
+                batch_number+=1
+                result_ids.extend(self.insert_texts(texts=text_batch,metadatas=metadata_batch,batch_number=batch_number,total_batches=total_batches,batch_size=batch_size,operation_id=operation_id,updating=updating))
                 text_batch=[]
                 metadata_batch=[]
         #for any remaining text in text_batch
         if text_batch:
-            result_ids.extend(self.insert_texts(text_batch,metadata_batch))
+            result_ids.extend(self.insert_texts(texts=text_batch,metadatas=metadata_batch,batch_number=batch_number,total_batches=total_batches,batch_size=batch_size,operation_id=operation_id,updating=updating))
         #function that trains the faiss index if 'ivf' in the index_type 
         #MUST FIX: if possible train the ivf in batches for memory efficiency, also try to train it in the background, 
         # since this holds up the processes
@@ -498,23 +431,35 @@ class MongoDBLocalVectorSearch(VectorStore):
         return result_ids
 
 
+
     def insert_texts(
             self,
             texts:List[str],
-            metadatas:List[Dict[str,Any]]
+            metadatas:List[Dict[str,Any]],
+            updating:bool = False,
+            **kwargs
     )->List:
         if not texts:
             return []
+        # operation_id=ObjectId()
+        operation_id=kwargs.get("operation_id")
+        batch_size=kwargs.get("batch_size")
+        batch_number=kwargs.get("batch_number")
+        total_batches=kwargs.get("total_batches")
+
         embeddings=self._embedder_model.embed_documents(texts)
         embeddings_np=np.array(embeddings).astype('float32')
-
+        
         if self._faiss_config.get('metric')=='cosine':
             faiss.normalize_L2(embeddings_np)
-        #------------------------------------------------------------BUILDING FAISS IDS WITH RE USING DELETED IDS----------------------------------------------
+        
+        #----------------------BUILDING FAISS IDS WITH RE USING DELETED IDS--------------------
         faiss_ids=[]
-        if hasattr(self._faiss_index,'add_with_ids'):
+        if hasattr(self._faiss_index,'add_with_ids') and self._faiss_config["index_type"] != 'hnsw':
+            print("reusing ids:")
             while self._deleted_faiss_ids and len(faiss_ids)<len(texts):
                 reused_id=self._deleted_faiss_ids.pop()
+                print("reused_id:",reused_id)
                 faiss_ids.append(reused_id)
 
         remaining_length=len(texts)-len(faiss_ids)
@@ -526,9 +471,11 @@ class MongoDBLocalVectorSearch(VectorStore):
                 start_index=self._next_faiss_id
             new_ids=np.arange(start_index,start_index+remaining_length).astype('int64')
             faiss_ids.extend(new_ids)
-            self._next_faiss_id=start_index+remaining_length+1
+            self._next_faiss_id=start_index+remaining_length
         faiss_ids=np.array(faiss_ids).astype('int64')
 
+        if embeddings_np.shape[0] != len(faiss_ids):
+            raise ValueError("Embedding count and FAISS ID count mismatch.")
         #---------------------------------------------------------------INSERTING DATA--------------------------------------------------------------------------
         
         #inserting all old and new ids int the db with the new text,metadata etc.
@@ -539,28 +486,36 @@ class MongoDBLocalVectorSearch(VectorStore):
                 self._text_key: text,
                 self._embedding_key: embedding,
                 **metadata,
-                'faiss_id': int(faiss_ids[i])
+                'faiss_id': int(faiss_ids[i]),
+                'state' : 'ACTIVE'
             }
             inserting.append(doc)
         #inserting the data
         insertion_result=self._collection.insert_many(inserting)
-
-        if embeddings_np.shape[0] != len(faiss_ids):
-            raise ValueError("Embedding count and FAISS ID count mismatch.")
         
         if hasattr(self._faiss_index,'add_with_ids'):
             self._faiss_index.add_with_ids(embeddings_np,faiss_ids)
         else:
+            logger.warning(f"FAISS index {self._faiss_config['index_type']} does not support add_with_ids, adding the ids normally")
             self._faiss_index.add(embeddings_np)
         #we always save the ids to the mapping dict after insertion
         result_ids=[]
         for i,inserted_id in enumerate(insertion_result.inserted_ids):
             faiss_id=int(faiss_ids[i])
             self._faiss_to_mongo_id[faiss_id]=inserted_id
-            result_ids.append(inserted_id)
+            result_ids.append(str(inserted_id))
         
-        return result_ids
-    
+        if not updating:
+            self.wal.log_insert(
+                operation_id=operation_id,
+                batch_num=batch_number,
+                mongo_ids=result_ids,
+                faiss_ids=faiss_ids
+                )
+        return result_ids #STRINGS NOT OBJECT ID
+
+
+
     def queryfilter(
             self,
             query:Dict[str,Any]
@@ -577,137 +532,257 @@ class MongoDBLocalVectorSearch(VectorStore):
             raise ValueError("Mismatch between length of faiss ids and mongo ids found by queryfilter().")
         return faiss_ids,mongo_ids
 
+    @traced_operation("deleting texts")
     def delete(
-            self,
-            query:Dict[str,Any],
-            # ids:Optional[List[str]] = None,
-            **kwargs:Any 
-    )->List:
-        """Deletes the documents with the query filter from the vectorstore and faiss index.
-
-            Args:
-                query: A MongoDB query filter to identify documents to delete.
-
-            Returns:
-                List of ids that were deleted from the vectorstore.
+        self,
+        query: Optional[Dict[str, Any]] = None,
+        ids: Optional[List[ObjectId]] = None,
+        updating:bool = False,
+        **kwargs: Any
+    ) -> Tuple:
         """
-        faiss_ids_to_delete,mongo_ids=self.queryfilter(query)
-        if not faiss_ids_to_delete:
-            return []
-       
-        faiss_ids_np=np.array(faiss_ids_to_delete).astype('int64')
-        if hasattr(self._faiss_index,'remove_ids'):
-            #removes it directly from the faiss index
-            self._faiss_index.remove_ids(faiss_ids_np)
-        else:
-            #adds the ids to the deleted ids set for re use during insertion 
-            self._deleted_faiss_ids.update(faiss_ids_to_delete)
-            logger.warning("FAISS index does not support removing ids. Deleted ids will be ignored or replaced during search/inserts.It is recommended to re-train the index to maintain a good search experience or add more vectors to replace the faiss inde")
-        #removes the ids from the mapping dict but its ok 
-        #since i will be replacing the id with new data whenever new data is added
-        for fid in faiss_ids_to_delete:
-            del self._faiss_to_mongo_id[fid]
-        deletion_result=self._collection.delete_many({'faiss_id':{'$in':faiss_ids_to_delete}})
-        # return [str(id) for id in ids]
-        return mongo_ids
-    
+        Deletes documents with proper isolation using operation IDs.
+        
+        Returns:
+            Dict with 'deleted_count' and 'deleted_ids'
+        """
+        operation_id =kwargs.get("operation_id",f"op_delete_{uuid.uuid4().hex[:8]}")
+        if not updating:
+            self.wal.begin_transaction(operation_id=operation_id)
+        try:
+            if not query and not ids:
+                raise ValueError("Must provide either query or ids")
+            
+            #dont write to the wal if updating is true
+            #only write once both delete and add are completd and we come back to update, where we then commit, more advanced version can be applied by actually logging both delete and add, but it means changing some data written to wal when we do begin,commit,insert,delete.
+            #too much extra work
+            # Build query
+            faiss_ids_to_delete = []
+            mongo_ids = []
+            
+            if ids:
+                id_query = {'_id': {'$in': ids}}
+                faiss_ids_to_delete_ids, mongo_ids_id = self.queryfilter(id_query)
+                faiss_ids_to_delete.extend(faiss_ids_to_delete_ids)
+                mongo_ids.extend(mongo_ids_id)
+            
+            if query:
+                faiss_ids_to_delete_query, mongo_query = self.queryfilter(query)
+                faiss_ids_to_delete.extend(faiss_ids_to_delete_query)
+                mongo_ids.extend(mongo_query)
+            
+            # Remove duplicates
+            faiss_ids_to_delete = list(set(faiss_ids_to_delete))
+            mongo_ids = list(set(mongo_ids))
+            
+            if not faiss_ids_to_delete or not mongo_ids:
+                self.wal.commit_transaction(operation_id=operation_id)
+                return []
+            
+            if not updating:
+                self.wal.log_delete(
+                    operation_id=operation_id,
+                    mongo_ids=mongo_ids,
+                    faiss_ids=faiss_ids_to_delete
+                )
+            
+            obj_mongo_ids = convert_to_ObjectId(mongo_ids)
+            faiss_ids_np = np.array(faiss_ids_to_delete).astype('int64')
+            
+            # STEP 1: Mark as DELETING with operation_id (FIXED)
+            self._collection.update_many(
+                {"_id": {"$in": obj_mongo_ids}},
+                {
+                    '$set': {
+                        'state': 'DELETING',
+                        'delete_operation_id': operation_id,  # NEW: Tag with this operation's ID
+                        'delete_timestamp': datetime.utcnow()  # NEW: For debugging/cleanup
+                    }
+                }
+            )
+            
+            # STEP 2: Remove from FAISS
+            if hasattr(self._faiss_index, 'remove_ids') and self._faiss_config["index_type"] != 'hnsw':
+                self._faiss_index.remove_ids(faiss_ids_np)
+            else:
+                logger.warning(f"FAISS index {self._faiss_config['index_type']} does not support remove_ids. Marking IDs as deleted in memory, will have to refresh (perform stat analysis or manual refresh)")
+            if not updating:
+                self._deleted_faiss_ids.update(faiss_ids_to_delete) 
+        
+            # STEP 3: Remove from mapping
+            for fid in faiss_ids_to_delete:
+                if fid in self._faiss_to_mongo_id:
+                    del self._faiss_to_mongo_id[fid]
+            
+            # STEP 4: Hard delete ONLY docs from THIS operation (FIXED)
+            deletion_result = self._collection.delete_many({
+                '_id': {'$in': obj_mongo_ids},           # NEW: Specific IDs
+                'delete_operation_id': operation_id       # NEW: Only this operation's docs
+            })
+            if not updating:
+                self.wal.commit_transaction(operation_id=operation_id)
+            return (deletion_result,obj_mongo_ids,faiss_ids_to_delete)
+        
+        except Exception as e:
+            self.wal.abort_transaction(operation_id=operation_id)
+            raise
+
+
+    @traced_operation("updating texts")
+    #FOR UPDATES, CHANGE THE FUNCTIONALITY THAT COMPLETELY REPLACES METADATA WITH NONE, IF USER DOESNT PASS IT
+    #THIS HAPPENS BECAUSE HERE METADATA IS PASSED AS NONE, AND WHEN WE DELETE THE INDEX, WE ARE NOT UPDATING METADATA TO BE THE DELTED ONE, AND THEN IT INSERTS INTO THE DB THE NONE METADATA
+    #SO INSTEAD OF DIRECTLY DELETING, INSTEAD ACTUALLY UPDATE EACH ID THAT MATCHES IDS AND REPLACE ONLY THOSE THAT THE USER INPUTS FIGURE THIS OUT LATER. BUT MAIN IDEA WORKS
     def update(
             self,
-            query:Dict[str,Any],
-            texts:Optional[List[str]],
+            texts:List[str],
             metadatas:Optional[List[Dict[str,Any]]]=None,
+            query:Optional[Dict[str,Any]]=None,
+            ids:Optional[List[ObjectId]]=None,
             **kwargs:Any
     )->List:
-        """Updates documents that match the query filter with new text and/or metadata.
+        #either get existing opid, or create a new one
+        operation_id=kwargs.get("operation_id",f"op_update_{uuid.uuid4().hex[:8]}") 
+        self.wal.begin_transaction(operation_id=operation_id)
+        deletion_result,deleted_mongo_ids,deleted_faiss_id=self.delete(
+            query=query,
+            ids=ids,
+            operation_id=operation_id,
+            updating=True,
+            **kwargs
+        ) #returns a dict acknowleding the delete, not the deleted ids 
+        
+        print("return from deleted ids in update:", deleted_mongo_ids,deleted_faiss_id)
+        added_ids=self.add_texts(
+            texts=texts,
+            metadatas=metadatas,
+            operation_id=operation_id,
+            updating=True,
+            **kwargs
+        )
+        self.wal.commit_transaction(operation_id=operation_id)
+        return added_ids
 
-            Args:
-                query: A MongoDB query filter to identify documents to update.
-                texts: Optional list of new texts to update the documents.
-                metadatas: Optional list of new metadatas to update the documents.
+        
+
+    # def update(
+    #         self,
+    #         texts:Optional[List[str]],
+    #         query:Optional[Dict[str,Any]]=None,
+    #         metadatas:Optional[List[Dict[str,Any]]]=None,
+    #         ids:Optional[List[ObjectId]]=None,
+    #         **kwargs:Any
+    # )->List:
+    #     """
+    #     Updates the documents that match with the query / ids with the specified texts,metadata 
+    #     """
+        
+    #     """Updates documents that match the query filter with new text and/or metadata.
+
+    #         Args:
+    #             query: A MongoDB query filter to identify documents to update.
+    #             texts: Optional list of new texts to update the documents.
+    #             metadatas: Optional list of new metadatas to update the documents.
+    #             ids: Optional List of mongo ids to update with text,metadata.
             
-            Returns:
-                List of ids that were updated in the vectorstore.
-        """
+    #         Returns:
+    #             List of ids that were updated in the vectorstore.
+    #     """
 
-        #2 ways to update the faiss index and database
-        """if faiss has the attribute to add with ids, then i can remove all ids that are to be removed, then add them back with the new embeddings
-           so basically calling delete(query) then add_text(texts,metadatas)
+    #     #2 ways to update the faiss index and database
+    #     """if faiss has the attribute to add with ids, then i can remove all ids that are to be removed, then add them back with the new embeddings
+    #        so basically calling delete(query) then add_text(texts,metadatas)
            
-           Otherwise i have to perform a delete for those ids, which means adding them into the deleted set and then remaking/adding data with new ids into the db 
-           basically,
+    #        Otherwise i have to perform a delete for those ids, which means adding them into the deleted set and then remaking/adding data with new ids into the db 
+    #        basically,
 
-           update data(query):
-            since no attr
-            i have to delete the ids related to the query, can only add ids to delted set and skip over them if found in sim search
-            then have to re add the data into the faiss index
-        """
-        _metadatas:Union[List|Generator]=metadatas or [{} for _ in texts]
-        batch_size=kwargs.get('batch_size',DEFAULT_INSERT_BATCH_SIZE)
-
-        faiss_ids_to_update,mongo_ids=self.queryfilter(query)
-        if not faiss_ids_to_update:
-            return []
+    #        update data(query):
+    #         since no attr
+    #         i have to delete the ids related to the query, can only add ids to delted set and skip over them if found in sim search
+    #         then have to re add the data into the faiss index
+    #     """
+    #     _metadatas:Union[List|Generator]=metadatas or [{} for _ in texts]
+    #     batch_size=kwargs.get('batch_size',DEFAULT_INSERT_BATCH_SIZE)
+    #     faiss_ids_to_update=[]
+    #     if ids:
+    #         id_query={
+    #             '_id':{
+    #                 '$in':ids
+    #             }
+    #         }
+    #         faiss_ids_to_update_ids,mongo_ids=self.queryfilter(id_query)
+    #         faiss_ids_to_update.extend(faiss_ids_to_update_ids)
+    #     if query:
+    #         faiss_ids_to_update_query,mongo_query=self.queryfilter(query)
+    #         faiss_ids_to_update.extend(faiss_ids_to_update_query)
+    #     else:
+    #         raise ValueError(f"Mongo query: '{query}' cannot be None while mongo ids: '{ids}' are also None, Remember to provide atleast 1 of them to update")
+    #     if not faiss_ids_to_update:
+    #         return []
         
-        faiss_ids_to_update_np=np.array(faiss_ids_to_update).astype('int64')
-        
-        # updated_ids=[] #to return
-        text_embeddings=self._embedder_model.embed_documents(texts) # all text embeddings
-        if self._faiss_config.get('metric') == 'cosine':
-            faiss.normalize_L2(text_embeddings)
+    #     faiss_ids_to_update_np=np.array(faiss_ids_to_update).astype('int64')
+    #     #updated_ids=[] #to return
+    #     text_embeddings=self._embedder_model.embed_documents(texts) #all text embeddings
+    #     if self._faiss_config.get('metric') == 'cosine':
+    #         faiss.normalize_L2(text_embeddings)
 
-        text_embeddings=np.array(text_embeddings).astype('float32')
-        faiss_ids=[]
-        if hasattr(self._faiss_index,'add_with_ids'):
-            self._faiss_index.remove_ids(faiss_ids_to_update_np)
-            self._faiss_index.add_with_ids(text_embeddings,faiss_ids_to_update_np)
-            #dont have to change faiss_to_mongoid mapping since none of the faiss ids or mongoids are changing, only the data
-            #and the vector in faiss is the only thing that changes essentially, which doesnt need remap
-            #so i make no appends to faiss_ids arr
-            faiss_ids=faiss_ids_to_update
-        else:
-            #Basically just delete and add again
-            #add all faiss ids to be deleted into the deleted set
-            self._deleted_faiss_ids.update(faiss_ids_to_update) #essentially marked as removed, so in sim search we skip these
-            #must delete mapping right now
-            #if i delete the mapping, i cannot re use it ofc so i need to make new mappings with new faiss ids but same mongo ids
-            for fid in faiss_ids_to_update:
-                del self._faiss_to_mongo_id[fid]
+    #     text_embeddings=np.array(text_embeddings).astype('float32')
+    #     faiss_ids=[]
+    #     if hasattr(self._faiss_index,'add_with_ids'):
+    #         self._faiss_index.remove_ids(faiss_ids_to_update_np)
+    #         self._faiss_index.add_with_ids(text_embeddings,faiss_ids_to_update_np)
+    #         #dont have to change faiss_to_mongoid mapping since none of the faiss ids or mongoids are changing, only the data
+    #         #and the vector in faiss is the only thing that changes essentially, which doesnt need remap
+    #         #so i make no appends to faiss_ids arr
+    #         faiss_ids=faiss_ids_to_update
+    #     else:
+    #         #Basically just delete and add again
+    #         #add all faiss ids to be deleted into the deleted set
+    #         self._deleted_faiss_ids.update(faiss_ids_to_update) #essentially marked as removed, so in sim search we skip these
+    #         #must delete mapping right now
+    #         #if i delete the mapping, i cannot re use it ofc so i need to make new mappings with new faiss ids but same mongo ids
+    #         for fid in faiss_ids_to_update:
+    #             del self._faiss_to_mongo_id[fid]
             
-            remaining_length=len(faiss_ids_to_update)
-            if self._faiss_to_mongo_id:
-                start_index=max(self._next_faiss_id,max(self._faiss_to_mongo_id.keys())+1)
-            else:
-                start_index=self._next_faiss_id
-            new_ids=np.arange(start_index,start_index+remaining_length).astype('int64')
-            faiss_ids.extend(new_ids)
-            self._next_faiss_id=start_index+remaining_length
+    #         remaining_length=len(faiss_ids_to_update)
+    #         if self._faiss_to_mongo_id:
+    #             start_index=max(self._next_faiss_id,max(self._faiss_to_mongo_id.keys())+1)
+    #         else:
+    #             start_index=self._next_faiss_id
+    #         new_ids=np.arange(start_index,start_index+remaining_length).astype('int64')
+    #         faiss_ids.extend(new_ids)
+    #         self._next_faiss_id=start_index+remaining_length
 
-            #add the embeddings into faiss
-            self._faiss_index.add(text_embeddings)
+    #         #add the embeddings into faiss
+    #         self._faiss_index.add(text_embeddings)
 
-            logger.warning("FAISS index does not support removing ids. Deleted ids will be ignored or replaced during search/inserts." \
-            "It is recommended to re-train the index to maintain a good search experience.")
+    #         logger.warning("FAISS index does not support removing ids. Deleted ids will be ignored or replaced during search/inserts." \
+    #         "It is recommended to re-train the index to maintain a good search experience.")
     
-        for fid,mid in zip(faiss_ids,mongo_ids):
-            self._faiss_to_mongo_id[fid]=mid
+    #     for fid,mid in zip(faiss_ids,mongo_ids):
+    #         self._faiss_to_mongo_id[fid]=mid
         
-        updates=[]
-        for mid, fid, text, embedding, metadata in zip(mongo_ids,faiss_ids,texts,text_embeddings,_metadatas):
-            updates.append(
-                UpdateOne(
-                    {"_id": mid},
-                    {"$set": {
-                        self._text_key: text,
-                        self._embedding_key: embedding,
-                        **metadata,
-                        "faiss_id": int(fid)
-                    }}
-                )
-            )
-        if updates:
-            self._collection.bulk_write(updates, ordered=False)
-        return mongo_ids
+    #     updates=[]
+    #     for mid, fid, text, embedding, metadata in zip(mongo_ids,faiss_ids,texts,text_embeddings,_metadatas):
+    #         updates.append(
+    #             UpdateOne(
+    #                 {"_id": mid},
+    #                 {"$set": {
+    #                     self._text_key: text,
+    #                     self._embedding_key: embedding,
+    #                     **metadata,
+    #                     "faiss_id": int(fid)
+    #                 }}
+    #             )
+    #         )
+    #     if updates:
+    #         self._collection.bulk_write(updates, ordered=False)
+    #     return mongo_ids
     
+
+
+
+
+    @traced_operation("similarity search")
     def _similarity_search_with_score(
         self,
         query: str,
@@ -759,16 +834,19 @@ class MongoDBLocalVectorSearch(VectorStore):
                 mongo_id = self._faiss_to_mongo_id[idx]
                 candidates.append((idx, mongo_id, dist))
         else:
-            distances,indices=self._faiss_index.search(query_embedding,k)
+            if self._faiss_config["index_type"] == "hnsw":
+                overfetch_factor = self._faiss_config.get('overfetch_factor', 5)
+            distances,indices=self._faiss_index.search(query_embedding,k * overfetch_factor)
             for dist, idx in zip(distances[0], indices[0]):
                 if idx == -1 or idx not in self._faiss_to_mongo_id or idx in self._deleted_faiss_ids:
+                    print(idx)
                     continue
                 mongo_id = self._faiss_to_mongo_id[idx]
                 candidates.append((idx, mongo_id, dist))
         
         if not candidates:
             return []
-
+        candidates=candidates[:k]
         #batch fetching
         mongo_ids = [mid for _, mid, _ in candidates]
         docs = list(self._collection.find(
@@ -794,6 +872,10 @@ class MongoDBLocalVectorSearch(VectorStore):
         return results
 
     
+
+
+
+
     def similarity_search_with_score(
             self,
             query:str,
@@ -811,6 +893,9 @@ class MongoDBLocalVectorSearch(VectorStore):
                 post_filter_query=post_filter_query
             )
             return result       
+
+
+
 
     def similarity_search(
             self,
@@ -830,6 +915,8 @@ class MongoDBLocalVectorSearch(VectorStore):
         return result
         # return result[0][0]
     
+
+
     @classmethod
     def from_texts(
         cls,
@@ -875,16 +962,4 @@ class MongoDBLocalVectorSearch(VectorStore):
         vectorstore=cls(collection,embedding,**kwargs)
         vectorstore.add_texts(texts,metadatas=metadatas)
         return vectorstore
-
-    # def retrain_index(self):
-    #     """
-    #     Trains the faiss index on all the data stored in MongoDB.
-    #     """
-    #     if 'ivf' not in self._faiss_config.get('index_type'):
-    #         logger.warning(f"FAISS index not a trainable type")
-    #         raise
-    #     embeddings=self._get_all_embeddings()
-    #     self._faiss_index.train(embeddings)
-
-    #### SIMILARITY SEARCH WITH SCORE FOR TOP K: RETURNS SCORE AND DATA
-    #### SIMILARITY SEARCH FOR TOP K: RETURNS DATA
+        

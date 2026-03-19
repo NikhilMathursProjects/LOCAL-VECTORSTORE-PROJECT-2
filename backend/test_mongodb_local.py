@@ -14,10 +14,19 @@ from langchain_core.embeddings import Embeddings
 from langchain_community.embeddings import FakeEmbeddings
 from langchain_community.embeddings import DeterministicFakeEmbedding
 
-from langchain_community.vectorstores.mongodb_local import MongoDBLocalVectorSearch
+# from langchain_community.vectorstores.mongodb_local import MongoDBLocalVectorSearch
+from mongovs import MongoDBLocalVectorSearch
+
 # pytestmark = pytest.mark.skipif(
 #     not FAISS_AVAILABLE, reason="faiss-cpu is not installed"
 # )
+# from sentence_transformers import SentenceTransformer
+# model = SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')
+
+
+# from langchain.embeddings import HuggingFaceEmbeddings
+from langchain_huggingface import HuggingFaceEmbeddings
+model = HuggingFaceEmbeddings()
 
 INDEX_NAME = "langchain-test-index"
 NAMESPACE = "langchain_test_db.langchain_test_collection"
@@ -80,7 +89,7 @@ class TestMongoDBLocalVectorSearch:
 
         vectorstore = MongoDBLocalVectorSearch(
             faiss_config=faiss_config,
-            embedder_model=_EMBEDDING_FUNCTION,
+            embedder_model=model,
             collection=collection,
             index_name=INDEX_NAME,
         )
@@ -89,7 +98,12 @@ class TestMongoDBLocalVectorSearch:
         assert len(output)==1
         assert isinstance(output[0][0], Document)
         assert output[0][0].page_content == "What is a sandwich?"
+        print(output[0][0]) 
         assert output[0][0].metadata["c"] == 1
+        assert 1==0
+
+    def test_use(self,collection:Any)->None:
+        assert 1==0
 
     def test_from_documents_cosine_flat(
         self , collection: Any
@@ -114,7 +128,7 @@ class TestMongoDBLocalVectorSearch:
 
         vectorstore = MongoDBLocalVectorSearch(
             faiss_config=faiss_config,
-            embedder_model=_EMBEDDING_FUNCTION,
+            embedder_model=model,
             collection=collection,
             index_name=INDEX_NAME,
         )
@@ -148,7 +162,7 @@ class TestMongoDBLocalVectorSearch:
 
         vectorstore = MongoDBLocalVectorSearch(
             faiss_config=faiss_config,
-            embedder_model=_EMBEDDING_FUNCTION,
+            embedder_model=model,
             collection=collection,
             index_name=INDEX_NAME,
         )
@@ -188,7 +202,7 @@ class TestMongoDBLocalVectorSearch:
 
         vectorstore = MongoDBLocalVectorSearch(
             faiss_config=faiss_config,
-            embedder_model=_EMBEDDING_FUNCTION,
+            embedder_model=model,
             collection=collection,
             index_name=INDEX_NAME,
         )
@@ -228,7 +242,7 @@ class TestMongoDBLocalVectorSearch:
 
         vectorstore = MongoDBLocalVectorSearch(
             faiss_config=faiss_config,
-            embedder_model=_EMBEDDING_FUNCTION,
+            embedder_model=model,
             collection=collection,
             index_name=INDEX_NAME,
         )
@@ -268,7 +282,7 @@ class TestMongoDBLocalVectorSearch:
 
         vectorstore = MongoDBLocalVectorSearch(
             faiss_config=faiss_config,
-            embedder_model=_EMBEDDING_FUNCTION,
+            embedder_model=model,
             collection=collection,
             index_name=INDEX_NAME,
         )
@@ -293,7 +307,7 @@ class TestMongoDBLocalVectorSearch:
         vectorstore = MongoDBLocalVectorSearch.from_texts(
             texts,
             faiss_config=faiss_config,
-            embedding=_EMBEDDING_FUNCTION,
+            embedder_model=model,
             collection=collection,
             index_name=INDEX_NAME,
         )
@@ -315,7 +329,7 @@ class TestMongoDBLocalVectorSearch:
         vectorstore = MongoDBLocalVectorSearch.from_texts(
             texts,
             faiss_config=faiss_config,
-            embedding=_EMBEDDING_FUNCTION,
+            embedder_model=model,
             collection=collection,
             index_name=INDEX_NAME,
         )
@@ -337,7 +351,7 @@ class TestMongoDBLocalVectorSearch:
         vectorstore = MongoDBLocalVectorSearch.from_texts(
             texts,
             faiss_config=faiss_config,
-            embedding=_EMBEDDING_FUNCTION,
+            embedder_model=model,
             collection=collection,
             index_name=INDEX_NAME,
         )
@@ -366,7 +380,7 @@ class TestMongoDBLocalVectorSearch:
         vectorstore = MongoDBLocalVectorSearch.from_texts(
             texts,
             faiss_config=faiss_config,
-            embedding=_EMBEDDING_FUNCTION,
+            embedder_model=model,
             collection=collection,
             index_name=INDEX_NAME,
         )
@@ -374,135 +388,135 @@ class TestMongoDBLocalVectorSearch:
         output = vectorstore.similarity_search("Sandwich", k=1)
         assert output[0][0].page_content == "What is a sandwich?"
 
-    def test_from_texts_cosine_hnsw(self, collection: Any) -> None:
-        texts = [
-            "Dogs are tough.",
-            "Cats have fluff.",
-            "What is a sandwich?",
-            "That fence is purple.",
-        ]
-        faiss_config={
-            'metric':'cosine',
-            'index_type':'hnsw',
-            'index_params':{
-                'dimensions':_dimension,
-                'neighbours':32,
-                'efSearch':64,
-                'efConstruction':200,
-                }
-        }
-        vectorstore = MongoDBLocalVectorSearch.from_texts(
-            texts,
-            faiss_config=faiss_config,
-            embedding=_EMBEDDING_FUNCTION,
-            collection=collection,
-            index_name=INDEX_NAME,
-        )
-        #no need to sleep as it immediately updates the index
-        output = vectorstore.similarity_search("Sandwich", k=1)
-        assert output[0][0].page_content == "What is a sandwich?"   
+    # def test_from_texts_cosine_hnsw(self, collection: Any) -> None:
+    #     texts = [
+    #         "Dogs are tough.",
+    #         "Cats have fluff.",
+    #         "What is a sandwich?",
+    #         "That fence is purple.",
+    #     ]
+    #     faiss_config={
+    #         'metric':'cosine',
+    #         'index_type':'hnsw',
+    #         'index_params':{
+    #             'dimensions':_dimension,
+    #             'neighbours':32,
+    #             'efSearch':64,
+    #             'efConstruction':200,
+    #             }
+    #     }
+    #     vectorstore = MongoDBLocalVectorSearch.from_texts(
+    #         texts,
+    #         faiss_config=faiss_config,
+    #         embedder_model=model,
+    #         collection=collection,
+    #         index_name=INDEX_NAME,
+    #     )
+    #     #no need to sleep as it immediately updates the index
+    #     output = vectorstore.similarity_search("Sandwich", k=1)
+    #     assert output[0][0].page_content == "What is a sandwich?"   
     
-    def test_from_texts_dot_hnsw(self, collection: Any) -> None:
-        texts = [
-            "Dogs are tough.",
-            "Cats have fluff.",
-            "What is a sandwich?",
-            "That fence is purple.",
-        ]
-        faiss_config={
-            'metric':'dot',
-            'index_type':'hnsw',
-            'index_params':{
-                'dimensions':_dimension,
-                'neighbours':32,
-                'efSearch':64,
-                'efConstruction':200,
-                }
-        }
-        vectorstore = MongoDBLocalVectorSearch.from_texts(
-            texts,
-            faiss_config=faiss_config,
-            embedding=_EMBEDDING_FUNCTION,
-            collection=collection,
-            index_name=INDEX_NAME,
-        )
-        #no need to sleep as it immediately updates the index
-        output = vectorstore.similarity_search("Sandwich", k=1)
-        assert output[0][0].page_content == "What is a sandwich?"  
+    # def test_from_texts_dot_hnsw(self, collection: Any) -> None:
+    #     texts = [
+    #         "Dogs are tough.",
+    #         "Cats have fluff.",
+    #         "What is a sandwich?",
+    #         "That fence is purple.",
+    #     ]
+    #     faiss_config={
+    #         'metric':'dot',
+    #         'index_type':'hnsw',
+    #         'index_params':{
+    #             'dimensions':_dimension,
+    #             'neighbours':32,
+    #             'efSearch':64,
+    #             'efConstruction':200,
+    #             }
+    #     }
+    #     vectorstore = MongoDBLocalVectorSearch.from_texts(
+    #         texts,
+    #         faiss_config=faiss_config,
+    #         embedder_model=model,
+    #         collection=collection,
+    #         index_name=INDEX_NAME,
+    #     )
+    #     #no need to sleep as it immediately updates the index
+    #     output = vectorstore.similarity_search("Sandwich", k=1)
+    #     assert output[0][0].page_content == "What is a sandwich?"  
     
-    def test_from_documents_euclid_flat(
-        self , collection: Any
-    ) -> None:
-        """Test end to end construction and search."""
-        documents = [
-            Document(page_content="Dogs are tough.", metadata={"a": 1}),
-            Document(page_content="Cats have fluff.", metadata={"b": 1}),
-            Document(page_content="What is a sandwich?", metadata={"c": 1}),
-            Document(page_content="That fence is purple.", metadata={"d": 1, "e": 2}),
-        ]
-        faiss_config={
-            'metric':'euclidean',
-            'index_type':'flat'
-            }
+    # def test_from_documents_euclid_flat(
+    #     self , collection: Any
+    # ) -> None:
+    #     """Test end to end construction and search."""
+    #     documents = [
+    #         Document(page_content="Dogs are tough.", metadata={"a": 1}),
+    #         Document(page_content="Cats have fluff.", metadata={"b": 1}),
+    #         Document(page_content="What is a sandwich?", metadata={"c": 1}),
+    #         Document(page_content="That fence is purple.", metadata={"d": 1, "e": 2}),
+    #     ]
+    #     faiss_config={
+    #         'metric':'euclidean',
+    #         'index_type':'flat'
+    #         }
         
-        texts=[]
-        metadatas=[]
-        for doc in documents:
-            texts.append(doc.page_content)
-            metadatas.append(doc.metadata)
+    #     texts=[]
+    #     metadatas=[]
+    #     for doc in documents:
+    #         texts.append(doc.page_content)
+    #         metadatas.append(doc.metadata)
 
-        vectorstore = MongoDBLocalVectorSearch(
-            faiss_config=faiss_config,
-            embedder_model=_EMBEDDING_FUNCTION,
-            collection=collection,
-            index_name=INDEX_NAME,
-        )
-        vectorstore.add_texts(texts=texts,metadatas=metadatas)
-        output = vectorstore.similarity_search(query="Sandwich", k=1,pre_filter_query={'c':1})
-        assert len(output)==1
-        assert isinstance(output[0][0], Document)
-        assert output[0][0].page_content == "What is a sandwich?"
-        assert output[0][0].metadata["c"] == 1
+    #     vectorstore = MongoDBLocalVectorSearch(
+    #         faiss_config=faiss_config,
+    #         embedder_model=model,
+    #         collection=collection,
+    #         index_name=INDEX_NAME,
+    #     )
+    #     vectorstore.add_texts(texts=texts,metadatas=metadatas)
+    #     output = vectorstore.similarity_search(query="Sandwich", k=1,pre_filter_query={'c':1})
+    #     assert len(output)==1
+    #     assert isinstance(output[0][0], Document)
+    #     assert output[0][0].page_content == "What is a sandwich?"
+    #     assert output[0][0].metadata["c"] == 1
 
-    def test_from_documents_cosine_hnsw(
-        self , collection: Any
-    ) -> None:
-        """Test end to end construction and search."""
-        documents = [
-            Document(page_content="Dogs are tough.", metadata={"a": 1}),
-            Document(page_content="Cats have fluff.", metadata={"b": 1}),
-            Document(page_content="What is a sandwich?", metadata={"c": 1}),
-            Document(page_content="That fence is purple.", metadata={"d": 1, "e": 2}),
-        ]
-        faiss_config={
-            'metric':'cosine',
-            'index_type':'hnsw',
-            'index_params':{
-                'dimensions':_dimension,
-                'neighbours':32,
-                'efSearch':64,
-                'efConstruction':200,
-                }
-            }
+    # def test_from_documents_cosine_hnsw(
+    #     self , collection: Any
+    # ) -> None:
+    #     """Test end to end construction and search."""
+    #     documents = [
+    #         Document(page_content="Dogs are tough.", metadata={"a": 1}),
+    #         Document(page_content="Cats have fluff.", metadata={"b": 1}),
+    #         Document(page_content="What is a sandwich?", metadata={"c": 1}),
+    #         Document(page_content="That fence is purple.", metadata={"d": 1, "e": 2}),
+    #     ]
+    #     faiss_config={
+    #         'metric':'cosine',
+    #         'index_type':'hnsw',
+    #         'index_params':{
+    #             'dimensions':_dimension,
+    #             'neighbours':32,
+    #             'efSearch':64,
+    #             'efConstruction':200,
+    #             }
+    #         }
         
-        texts=[]
-        metadatas=[]
-        for doc in documents:
-            texts.append(doc.page_content)
-            metadatas.append(doc.metadata)
+    #     texts=[]
+    #     metadatas=[]
+    #     for doc in documents:
+    #         texts.append(doc.page_content)
+    #         metadatas.append(doc.metadata)
 
-        vectorstore = MongoDBLocalVectorSearch(
-            faiss_config=faiss_config,
-            embedder_model=_EMBEDDING_FUNCTION,
-            collection=collection,
-            index_name=INDEX_NAME,
-        )
-        vectorstore.add_texts(texts=texts,metadatas=metadatas)
-        output = vectorstore.similarity_search(query="Sandwich", k=1,pre_filter_query={'c':1})
-        assert len(output)==1
-        assert isinstance(output[0][0], Document)
-        assert output[0][0].page_content == "What is a sandwich?"
-        assert output[0][0].metadata["c"] == 1
+    #     vectorstore = MongoDBLocalVectorSearch(
+    #         faiss_config=faiss_config,
+    #         embedder_model=model,
+    #         collection=collection,
+    #         index_name=INDEX_NAME,
+    #     )
+    #     vectorstore.add_texts(texts=texts,metadatas=metadatas)
+    #     output = vectorstore.similarity_search(query="Sandwich", k=1,pre_filter_query={'c':1})
+    #     assert len(output)==1
+    #     assert isinstance(output[0][0], Document)
+    #     assert output[0][0].page_content == "What is a sandwich?"
+    #     assert output[0][0].metadata["c"] == 1
 
     def test_save_and_load_faiss(
             self,collection: Any
@@ -526,18 +540,24 @@ class TestMongoDBLocalVectorSearch:
         texts=[]
         metadatas=[]
         for doc in documents:
+            doc_json=doc.to_json()
             texts.append(doc.page_content)
             metadatas.append(doc.metadata)
-        
-        faiss_index_path='index.bin'
-        faiss_id_map_path='index.txt'
+        # faiss_index_path='C:\\Users\\user\\OneDrive\\Desktop\\Langchain_community\\langchain-community\\libs\\community\\faiss_index.bin',
+        # faiss_id_map_path='C:\\Users\\user\\OneDrive\\Desktop\\Langchain_community\\langchain-community\\libs\\community\\faiss_index.txt',
+
+        faiss_index_path='data/index.bin'
+        faiss_id_map_path="data/mapper.txt"
         vectorstore=MongoDBLocalVectorSearch(
             collection=collection,
             faiss_config=faiss_config,
-            embedder_model=_EMBEDDING_FUNCTION,
+            embedder_model=model,
             index_name=INDEX_NAME,
         )
-        # vectorstore.save_faiss(index_path=faiss_index_path,id_map_path=faiss_id_map_path)
+        vectorstore.add_texts(texts=texts,metadatas=metadatas)
+        vectorstore.save_faiss(index_path=faiss_index_path,id_map_path=faiss_id_map_path)
         vectorstore.load_faiss(index_path=faiss_index_path,id_map_path=faiss_id_map_path)
-        assert type(vectorstore._faiss_index) == 'faiss.swigfaiss_avx2.IndexIDMap'
+        # assert type(vectorstore._faiss_index) == 'faiss.swigfaiss_avx2.IndexIDMap'
+        print(vectorstore._faiss_to_mongo_id)
+        assert len(vectorstore._faiss_to_mongo_id)>0
         

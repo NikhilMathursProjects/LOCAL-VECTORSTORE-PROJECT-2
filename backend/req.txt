@@ -1,0 +1,6 @@
+pip install -U \
+  langchain-core \
+  langchain-community \
+  pydantic>=2.7 \
+  pymongo \
+  faiss-cpu
