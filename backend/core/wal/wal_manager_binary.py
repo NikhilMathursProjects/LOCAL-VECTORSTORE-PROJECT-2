@@ -48,7 +48,7 @@ class WALRecord:
     
     @staticmethod
     def from_bytes(data: bytes) -> 'WALRecord':
-        lsn, record_type, data_length = struct.unpack('QBI', data[:13])
+        lsn, record_type, data_length = struct.unpack('<QBI', data[:13])
         
         data_start = 13
         data_end = data_start + data_length
@@ -107,7 +107,7 @@ class WALManager:
                 if len(header_data) < 13:
                     break
                 
-                lsn, record_type, data_length = struct.unpack('QBI', header_data)
+                lsn, record_type, data_length = struct.unpack('<QBI', header_data)
                 last_lsn = max(last_lsn, lsn)
                 self.wal_fd.seek(data_length + 8, os.SEEK_CUR)
             
@@ -173,15 +173,15 @@ class WALManager:
             # if len(self.buffer) >= self.buffer_size:
             #     self._flush()
             print("buffer_size:",len(self.buffer))
-            if time.time()-self.timer >100:
-                self.timer=time.time()
-                self._flush()
-            if len(self.buffer)>=self.buffer_size:
-                self._flush()
-            # if time.time()-self.timer >100 or len(self.buffer)>=self.buffer_size:
-            #     print(time.time()-self.timer)
+            # if time.time()-self.timer >5:
             #     self.timer=time.time()
             #     self._flush()
+            # if len(self.buffer)>=self.buffer_size:
+            #     self._flush()
+            if time.time()-self.timer >1 or len(self.buffer)>=self.buffer_size:
+                print(time.time()-self.timer)
+                self.timer=time.time()
+                self._flush()
             
             return lsn
     
@@ -215,11 +215,21 @@ class WALManager:
             **metadata
         })
     
-    def log_delete(self, operation_id: str, mongo_ids: List[str], faiss_ids: List[int], **metadata) -> int:
+    def log_delete(self, operation_id: str, mongo_ids: List[str], faiss_ids: List[int], deleted_records: List[Dict[str,Any]], **metadata) -> int:
         return self._log_record(RecordType.DELETE, {
             "operation_id": operation_id,
             "mongo_ids": mongo_ids,
             "faiss_ids": faiss_ids,
+            "deleted_records":deleted_records,
+            **metadata
+        })
+    
+    def log_update_delete(self, operation_id: str, mongo_ids: List[str], faiss_ids: List[int], deleted_records: List[Dict[str,Any]],**metadata):
+        return self._log_record(RecordType.DELETE,{
+            "operation_id": operation_id,
+            "mongo_ids": mongo_ids,
+            "faiss_ids": faiss_ids,
+            "deleted_records": deleted_records,
             **metadata
         })
     

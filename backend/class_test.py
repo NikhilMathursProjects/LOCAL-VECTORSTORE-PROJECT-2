@@ -24,7 +24,7 @@ colname="tester_coll"
 
 client=MongoClient(uri)
 collection=client[dbname][colname]
-index_id=6
+index_id=80
 
 faiss_config={
             'metric':'euclidean',
@@ -52,8 +52,10 @@ for doc in documents:
     texts.append(doc.page_content)
     metadatas.append(doc.metadata)
 
-inserted_ids=vectorstore.add_texts(texts=texts,metadatas=metadatas)
-print("INSERTED IDS:",inserted_ids)
+# vectorstore.load_faiss()
+
+# inserted_ids=vectorstore.add_texts(texts=texts,metadatas=metadatas)
+# print("INSERTED IDS:",inserted_ids)
 # print("saving faiss")
 # vectorstore.save_faiss()
 # print("BEFORE DELETE:")
@@ -63,13 +65,14 @@ print(output)
 print(vectorstore._faiss_to_mongo_id)
 
 # mongo_ids_deleted=vectorstore.delete(ids=[ObjectId(inserted_ids[0])])
-mongo_ids_updated = vectorstore.update(texts=["Updated dogs are goated"],metadatas=[{"a":20}], ids=[ObjectId(inserted_ids[0])])
+# mongo_ids_updated = vectorstore.update(texts=["Updated dogs are goated"],metadatas=[{"a":20}], ids=[ObjectId(inserted_ids[0])])
 # print("AFTER DELETE:")
-print("AFTER UPDATE:")
-print("mongo mapping:",vectorstore._faiss_to_mongo_id)
-print("sim search:")
-output=vectorstore.similarity_search(query="dog",k=1)
-print(output)
+# print("AFTER UPDATE:")
+# print("mongo mapping:",vectorstore._faiss_to_mongo_id)
+# print("sim search:")
+# output=vectorstore.similarity_search(query="dog",k=1)
+# print(output)
+# vectorstore.save_faiss()
 # print("mongo_ids_deleted:",mongo_ids_deleted)
 
 # vs=MongoDBLocalVectorSearch(

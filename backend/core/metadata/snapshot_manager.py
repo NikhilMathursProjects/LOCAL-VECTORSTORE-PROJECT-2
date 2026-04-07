@@ -20,6 +20,7 @@ class SnapshotManager:
             self,
             snapshot_dir:str,
             wal:WALManager,
+            metadata_manager:MetadataManager,
             dbname:str,
             collname:str,
             index_id:Any,
@@ -109,7 +110,7 @@ class SnapshotManager:
                 updates={
                     "snapshots":snapshot_metadata
                 }
-                print("PRINT:",updates)
+                # print("PRINT:",updates)
                 self.metadata_manager.update(index_id=self.index_id,updates=updates)
             # return {
             #     "faiss_index":faiss_index,
@@ -128,12 +129,12 @@ class SnapshotManager:
     def load_recent_snapshot(self):
         print("at load snap funct")
         snapshot_metadata=self.get_snapshot_metadata()
-        print("SNAPSHOT METADATA:",snapshot_metadata)
+        # print("SNAPSHOT METADATA:",snapshot_metadata)
         if snapshot_metadata and snapshot_metadata["snapshots"]:
             recent_snapshot_metadata=snapshot_metadata["snapshots"][-1]
-            print("recent snapshot:",recent_snapshot_metadata)
+            # print("recent snapshot:",recent_snapshot_metadata)
             recent_snapshot_path=recent_snapshot_metadata["snapshot_path"]
-            print("recent snapshot path:",recent_snapshot_path)
+            # print("recent snapshot path:",recent_snapshot_path)
             snapshot_path=Path(recent_snapshot_path)
 
             faiss_index_path=f"{snapshot_path}/faiss_index.index"

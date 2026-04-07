@@ -1,0 +1,1 @@
+{"next_faiss_id": 5, "faiss_config": {"metric": "euclidean", "index_type": "hnsw"}}

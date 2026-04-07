@@ -18,6 +18,7 @@ import json
 import uuid
 import math
 import faiss
+import time
 import datetime
 import numpy as np
 from bson import BSON
@@ -31,6 +32,7 @@ from langchain_core.embeddings import Embeddings
 from langchain_core.vectorstores import VectorStore
 
 from core.wal.wal_manager_binary import WALManager
+from core.wal.recovery_manager import RecoveryManager
 from core.events.event_emitter import EventEmitter
 from core.events.decorators import traced_operation,traced_step
 from core.metadata.metadata_manager import MetadataManager
@@ -190,7 +192,7 @@ class MongoDBLocalVectorSearch(VectorStore):
         #Initializes the index to none and the faiss_to_mongo id mapping to an empty dict
         self._faiss_index: Any = None #faiss index
         self._faiss_to_mongo_id: Dict[str|Any] = {} #id mapping dict
-        self._deleted_faiss_ids: int=set() #all deleted ids dict
+        self._deleted_faiss_ids=set() #all deleted ids dict
         self._next_faiss_id: int=0 #helper variable for data insertion
         self._index_metadata:Dict={
             "next_faiss_id":self._next_faiss_id,
@@ -202,7 +204,7 @@ class MongoDBLocalVectorSearch(VectorStore):
         self.db_name=self.db.name
         self.coll_name=self._collection.name
 
-        #for visibility and debugging
+        #for visibility and debugging WEBSOCKET
         oplog_file_name=f"oplog_{self.db.name}_{self._collection.name}_{self._index_id}.jsonl"
         self.oplog_dir=Path(f"logs/operation_logs")
         self.oplog_dir.mkdir(parents=True,exist_ok=True)
@@ -210,38 +212,63 @@ class MongoDBLocalVectorSearch(VectorStore):
         self.syslog_file = "logs/system_logs/syslog.jsonl"
         self.oplog_file="logs/operation_logs/"+oplog_file_name
 
-        #init components
+        #init components 
         self.events = EventEmitter()
         self.metadata = MetadataManager()
 
-        #for WAL
+        #for WAL 
         wal_path = f"logs/wal/{self.db_name}_{self.coll_name}_{self._index_id}.wal"
         self.wal = WALManager(wal_path, buffer_size=5)
 
-        #for recovery
-
+        #ADD TO RECOVERY
         
-        if not self._embedder_model:
-            self._no_embedder_init_faiss_index(dimensions=self._dimensions)
-        else:
-            self._initialize_faiss_index()
+            
+        # if not self._embedder_model:
+        #     self._no_embedder_init_faiss_index(dimensions=self._dimensions)
+        
 
         #for snapshot [persistence]
         self.snapshot_dir=f"snapshots/snapshot_{self.db.name}_{self._collection.name}_{self._index_id}"
         self.snapshot_manager=SnapshotManager(
             snapshot_dir=self.snapshot_dir,
             wal=self.wal,
+            metadata_manager=self.metadata,
             dbname=self.db_name,
             collname=self.coll_name,
-            index_id=index_id,
+            index_id=self._index_id,
             faiss_index=self._faiss_index,
             faiss_to_mongo_id=self._faiss_to_mongo_id,
             deleted_ids_set=self._deleted_faiss_ids,
             index_metadata=self._index_metadata
         )
 
+        #for recovery | ON STARTUP | ON CRASH
+        class_metadata = self._faiss_config
+        class_metadata.update({"embedding_key":self._embedding_key})
+        print(class_metadata)
+        self.recovery = RecoveryManager( 
+            wal_path=wal_path, 
+            mongodb_collection=self._collection, 
+            snapshot_manager=self.snapshot_manager,
+            class_metadata=class_metadata
+        )
 
-    
+        key = f"{self.db_name}.{self.coll_name}.{self._index_id}"
+        snapshot_metadata = self.metadata.get(index_id=self._index_id) #very imp
+        print(snapshot_metadata)
+
+        if snapshot_metadata["total_snapshots"]==0:
+            self._initialize_faiss_index()
+        
+        if snapshot_metadata["total_snapshots"]>0:
+            self.load_faiss() #which updates all my variables related  |  loads most recent snapshot
+            output = self.recovery.recoverer(index_type=self._faiss_config["index_type"],faiss_index=self._faiss_index,checkpoint_mappings=self._faiss_to_mongo_id,checkpoint_deleted=self._deleted_faiss_ids,checkpoint_next_faiss_ids=self._next_faiss_id) #which loads the index from checkpoint and recovers the index and other metadata to safe state just before the crash
+            print(type(output))
+            self._faiss_index, self._faiss_to_mongo_id,self._deleted_faiss_ids,self._next_faiss_id = output
+            print("completed recovery")
+            self.save_faiss()
+            print("saving")
+
     # @traced_operation
     def _no_embedder_init_faiss_index(self,dimensions:int=364):
         """
@@ -289,6 +316,7 @@ class MongoDBLocalVectorSearch(VectorStore):
             if not is_param_valid(param):
                 raise ValueError(f"Invalid FAISS parameter: {param}. Valid parameters are: {valid_params}")
         self._faiss_index=faiss_creator[metric][index_type](dimensions,**params_copy)
+        self.save_faiss()
         # self._requires_training = 'ivf' in index_type
 
     @traced_operation("loading recent snapshot")
@@ -300,6 +328,8 @@ class MongoDBLocalVectorSearch(VectorStore):
         """
         print("loading!!")
         snapshot_data=self.snapshot_manager.load_recent_snapshot()
+        if not snapshot_data:
+            return {"error":"couldnt load snapshot"}
         if "error" in snapshot_data:
             return {"error":snapshot_data["error"]}
         self._faiss_index=snapshot_data["faiss_index"]
@@ -398,10 +428,10 @@ class MongoDBLocalVectorSearch(VectorStore):
             Returns:
                 List of ids from adding the texts into the vectorstore.
         """ 
-        operation_id = f"op_insert_{uuid.uuid4().hex[:8]}"
+        operation_id =  kwargs.get("operation_id",f"op_insert_{uuid.uuid4().hex[:8]}")
         if not updating:
             self.wal.begin_transaction(operation_id=operation_id)
-
+        print("BEGIN")
         batch_size=max(100, math.ceil(len(texts) // 100))
         _metadatas:Union[List|Generator]=metadatas or [{} for _ in texts]
         text_batch=[]
@@ -416,6 +446,7 @@ class MongoDBLocalVectorSearch(VectorStore):
             if (i+1) % batch_size==0:
                 # self._requires_training= 'ivf' in self._faiss_config.get('index_type','flat')
                 batch_number+=1
+                print(f"BEGIN BATCH:{batch_number}")
                 result_ids.extend(self.insert_texts(texts=text_batch,metadatas=metadata_batch,batch_number=batch_number,total_batches=total_batches,batch_size=batch_size,operation_id=operation_id,updating=updating))
                 text_batch=[]
                 metadata_batch=[]
@@ -428,6 +459,9 @@ class MongoDBLocalVectorSearch(VectorStore):
         # self._requires_training= 'ivf' in self._faiss_config.get('index_type','flat')
         # if self._requires_training:
         #     self.retrain_index()
+        if not updating:
+            self.wal.commit_transaction(operation_id=operation_id)
+
         return result_ids
 
 
@@ -447,15 +481,18 @@ class MongoDBLocalVectorSearch(VectorStore):
         batch_number=kwargs.get("batch_number")
         total_batches=kwargs.get("total_batches")
 
+        print("creating embeddings")
+        embed_start = time.time()
         embeddings=self._embedder_model.embed_documents(texts)
         embeddings_np=np.array(embeddings).astype('float32')
-        
+        print("completed embeddings:",time.time()-embed_start)
+
         if self._faiss_config.get('metric')=='cosine':
             faiss.normalize_L2(embeddings_np)
-        
+
         #----------------------BUILDING FAISS IDS WITH RE USING DELETED IDS--------------------
         faiss_ids=[]
-        if hasattr(self._faiss_index,'add_with_ids') and self._faiss_config["index_type"] != 'hnsw':
+        if hasattr(self._faiss_index,'add_with_ids') and hasattr(self._faiss_index,"remove_ids") and self._faiss_config["index_type"] != 'hnsw':
             print("reusing ids:")
             while self._deleted_faiss_ids and len(faiss_ids)<len(texts):
                 reused_id=self._deleted_faiss_ids.pop()
@@ -473,7 +510,7 @@ class MongoDBLocalVectorSearch(VectorStore):
             faiss_ids.extend(new_ids)
             self._next_faiss_id=start_index+remaining_length
         faiss_ids=np.array(faiss_ids).astype('int64')
-
+        print("completed faiss ids creation")
         if embeddings_np.shape[0] != len(faiss_ids):
             raise ValueError("Embedding count and FAISS ID count mismatch.")
         #---------------------------------------------------------------INSERTING DATA--------------------------------------------------------------------------
@@ -491,7 +528,9 @@ class MongoDBLocalVectorSearch(VectorStore):
             }
             inserting.append(doc)
         #inserting the data
+        print("inserting the docs")
         insertion_result=self._collection.insert_many(inserting)
+        print("inserted")
         
         if hasattr(self._faiss_index,'add_with_ids'):
             self._faiss_index.add_with_ids(embeddings_np,faiss_ids)
@@ -499,19 +538,21 @@ class MongoDBLocalVectorSearch(VectorStore):
             logger.warning(f"FAISS index {self._faiss_config['index_type']} does not support add_with_ids, adding the ids normally")
             self._faiss_index.add(embeddings_np)
         #we always save the ids to the mapping dict after insertion
+        print("added to faiss")
         result_ids=[]
         for i,inserted_id in enumerate(insertion_result.inserted_ids):
             faiss_id=int(faiss_ids[i])
             self._faiss_to_mongo_id[faiss_id]=inserted_id
             result_ids.append(str(inserted_id))
-        
-        if not updating:
-            self.wal.log_insert(
-                operation_id=operation_id,
-                batch_num=batch_number,
-                mongo_ids=result_ids,
-                faiss_ids=faiss_ids
-                )
+        print("updated the mappings")
+        # if not updating:
+        self.wal.log_insert(
+            operation_id=operation_id,
+            batch_num=batch_number,
+            mongo_ids=result_ids,
+            faiss_ids=faiss_ids
+        )
+        print("wal updated")
         return result_ids #STRINGS NOT OBJECT ID
 
 
@@ -531,6 +572,19 @@ class MongoDBLocalVectorSearch(VectorStore):
         if len(faiss_ids)!=len(mongo_ids):
             raise ValueError("Mismatch between length of faiss ids and mongo ids found by queryfilter().")
         return faiss_ids,mongo_ids
+
+    """
+    WAL
+    UPDATE BEGIN OPID 1
+    -----DELETE,
+    LOG UPDATE DELETE (FAISS IDS[], MONGO IDS[],DELETED RECORDS[{}])
+    --------
+    CRASH here, then rollback the delete, if crash in delete func, no issue, if after delete then add, it will still rollback the delete function
+    -----ADD
+    LOG UPDATE ADD (FAISS IDS[], MONGO IDS[])
+    crash before commit written, it will rollback too
+    """
+
 
     @traced_operation("deleting texts")
     def delete(
@@ -579,48 +633,73 @@ class MongoDBLocalVectorSearch(VectorStore):
                 self.wal.commit_transaction(operation_id=operation_id)
                 return []
             
-            if not updating:
-                self.wal.log_delete(
-                    operation_id=operation_id,
-                    mongo_ids=mongo_ids,
-                    faiss_ids=faiss_ids_to_delete
-                )
-            
+
             obj_mongo_ids = convert_to_ObjectId(mongo_ids)
             faiss_ids_np = np.array(faiss_ids_to_delete).astype('int64')
             
-            # STEP 1: Mark as DELETING with operation_id (FIXED)
+            deleted_records = self._collection.find(
+                {
+                    "_id": {"$in": obj_mongo_ids},
+                }
+            )
+            for doc in deleted_records:
+                doc["_id"] = str(doc["_id"])
+
+            self.wal.log_delete(
+                operation_id=operation_id,
+                mongo_ids=mongo_ids,
+                faiss_ids=faiss_ids_to_delete,
+                deleted_records = list(deleted_records)
+            )
+
+            # STEP 1: Mark as DELETING with operation_id (FIXED) , so if it crashes before this, doesnt really matter cause we never did anything in completion
             self._collection.update_many(
                 {"_id": {"$in": obj_mongo_ids}},
                 {
                     '$set': {
                         'state': 'DELETING',
-                        'delete_operation_id': operation_id,  # NEW: Tag with this operation's ID
-                        'delete_timestamp': datetime.utcnow()  # NEW: For debugging/cleanup
+                        'delete_operation_id': operation_id,  # tag with this operation's ID
+                        'delete_timestamp': datetime.utcnow()  # for debugging/cleanup
                     }
                 }
             )
             
-            # STEP 2: Remove from FAISS
+            # STEP 2: Remove from FAISS , doesnt really matter if it crashes here, cause same reason as above, and faiss will be updated from checkpoint
             if hasattr(self._faiss_index, 'remove_ids') and self._faiss_config["index_type"] != 'hnsw':
                 self._faiss_index.remove_ids(faiss_ids_np)
             else:
                 logger.warning(f"FAISS index {self._faiss_config['index_type']} does not support remove_ids. Marking IDs as deleted in memory, will have to refresh (perform stat analysis or manual refresh)")
-            if not updating:
-                self._deleted_faiss_ids.update(faiss_ids_to_delete) 
-        
-            # STEP 3: Remove from mapping
+            # if not updating:
+            #     self._deleted_faiss_ids.update(faiss_ids_to_delete) 
+            self._deleted_faiss_ids.update(faiss_ids_to_delete) 
+
+
+            # STEP 3: Remove from mapping , also same as above for recovery
             for fid in faiss_ids_to_delete:
                 if fid in self._faiss_to_mongo_id:
                     del self._faiss_to_mongo_id[fid]
             
-            # STEP 4: Hard delete ONLY docs from THIS operation (FIXED)
+            # STEP 4: Hard delete ONLY docs from THIS operation (FIXED), This is very important, cause if proc crashes before this, doesnt matter, 
+            # but if it crashes after this delete and before the commit to wal, i will be cooked. 
+            # so i first write to wal, then delete, it means that in my recovery , 
+            # all i have to do is check for state : DELETING and i can remove them without any issues
+            # #because in mongodb if i see state: DELETING , that means that there was an issue in deleting it, so i can go ahead and delete it considering that it was already marked for deletion 
+
+            # VERY IMPORTANT
+            #if it crashes here, doesnt matter => in the wal , i gather all deletes mongo ids, and check in mongodb
+            #if they exist in mongodb with key("delete_operation_id") and the opid matches for that delete op, i will delete the record
+            #if they dont exist in mongodb , all good, just move on. 
+            #basically if the wal has said committed, and data is not deleted from mongodb, then i can go ahead and delete it. [wal contains faiss_deleted_id =[..] , mongo_id = [..] ]
+            #if the wal doesnt commit, means that the delete many never happened, so we can leave all data uncommited, or choose to delete it [ wal can contain faiss_ids = [..], mongo_ids = [..] ]
+            #since wal can contain the data, but it never commits, we must not delete from the db (safer this way i think)
             deletion_result = self._collection.delete_many({
                 '_id': {'$in': obj_mongo_ids},           # NEW: Specific IDs
                 'delete_operation_id': operation_id       # NEW: Only this operation's docs
-            })
+            }) 
+
             if not updating:
                 self.wal.commit_transaction(operation_id=operation_id)
+
             return (deletion_result,obj_mongo_ids,faiss_ids_to_delete)
         
         except Exception as e:
@@ -650,7 +729,7 @@ class MongoDBLocalVectorSearch(VectorStore):
             updating=True,
             **kwargs
         ) #returns a dict acknowleding the delete, not the deleted ids 
-        
+        #if it commits the delete, then crashes, what will i do ?
         print("return from deleted ids in update:", deleted_mongo_ids,deleted_faiss_id)
         added_ids=self.add_texts(
             texts=texts,
@@ -661,6 +740,7 @@ class MongoDBLocalVectorSearch(VectorStore):
         )
         self.wal.commit_transaction(operation_id=operation_id)
         return added_ids
+
 
         
 
@@ -836,7 +916,7 @@ class MongoDBLocalVectorSearch(VectorStore):
         else:
             if self._faiss_config["index_type"] == "hnsw":
                 overfetch_factor = self._faiss_config.get('overfetch_factor', 5)
-            distances,indices=self._faiss_index.search(query_embedding,k * overfetch_factor)
+            distances,indices=self._faiss_index.search(query_embedding,k * overfetch_factor) if self._faiss_config["index_type"] == "hnsw" else self._faiss_index.search(query_embedding,k) 
             for dist, idx in zip(distances[0], indices[0]):
                 if idx == -1 or idx not in self._faiss_to_mongo_id or idx in self._deleted_faiss_ids:
                     print(idx)
@@ -844,17 +924,21 @@ class MongoDBLocalVectorSearch(VectorStore):
                 mongo_id = self._faiss_to_mongo_id[idx]
                 candidates.append((idx, mongo_id, dist))
         
+        print("ALL CANDIDATES",candidates)
         if not candidates:
             return []
         candidates=candidates[:k]
+        print("TOP K CANDIDATES:",candidates)
         #batch fetching
         mongo_ids = [mid for _, mid, _ in candidates]
+        # obj_mongo_ids = convert_to_ObjectId(mongo_ids)
+        # print(obj_mongo_ids)
         docs = list(self._collection.find(
             {"_id": {"$in": mongo_ids}},
             {self._embedding_key: 0}
         ))
         doc_map = {doc["_id"]: doc for doc in docs}
-
+        print("DOC MAP:",doc_map)
         results = []
         for fid, mid, dist in candidates:
             doc = doc_map.get(mid)

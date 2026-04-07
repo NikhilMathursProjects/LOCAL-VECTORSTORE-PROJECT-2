@@ -53,15 +53,23 @@ class MetadataManager:
                 json.dump(data, f, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
-            
+            print("file saved")
             tmp_file.replace(self.metadata_file)
+            print("file replaced")
         except Exception as e:
             print(f"Failed to persist metadata: {e}")
             if tmp_file.exists():
                 tmp_file.unlink()
     
     def get(self, index_id: str) -> Optional[Dict[str, Any]]:
+        """
+        index_id is preferebly dbname.colname.id
+        but it can work for just id
+        """
         with self._lock:
+            self._load()
+            print("INDEX ID:",index_id)
+            print("INDEXES:",self._index,"\n\n")
             if index_id in self._index:
                 return self._index[index_id].copy()
             
@@ -83,6 +91,7 @@ class MetadataManager:
                 index_info["collection"],
                 index_info["index_id"]
             )
+            print("KEY:",key)
             
             if "created_at" not in index_info:
                 index_info["created_at"] = datetime.utcnow().isoformat()
@@ -97,8 +106,9 @@ class MetadataManager:
                 "total_snapshots":0,
                 "snapshots":[]
             }
-            
+            # print("DETAILS:",details)
             self._index[key] = details
+            # print("INDEX:",self._index)
             self._persist()
     
     def update(self, index_id: str, updates: Dict[str, Any]):
