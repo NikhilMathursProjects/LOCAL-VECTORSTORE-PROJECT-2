@@ -2,16 +2,17 @@ from __future__ import annotations
 import logging
 from typing import (
     TYPE_CHECKING,
-    Any,
-    Callable,
-    Dict,
+    Annotated,
     Generator,
-    Iterable,
-    List,
+    Callable,
     Optional,
-    Tuple,
+    Iterable,
     TypeVar,
+    Tuple,
     Union,
+    List,
+    Dict,
+    Any,
 )
 import os
 import json
@@ -20,12 +21,15 @@ import math
 import faiss
 import time
 import datetime
+import threading
 import numpy as np
+import pandas as pd
 from bson import BSON
 from pathlib import Path
 from pymongo import UpdateOne
 from datetime import datetime
 from bson import ObjectId,encode
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
@@ -42,9 +46,149 @@ from core.metadata.snapshot_manager import SnapshotManager
 if TYPE_CHECKING:
     from pymongo.collection import Collection
 
-MongoDBDocumentType = TypeVar("MongoDBDocumentType", bound=Dict[str, Any])
 logger = logging.getLogger(__name__)
 DEFAULT_INSERT_BATCH_SIZE = 100
+MongoDBDocumentType = TypeVar("MongoDBDocumentType", bound=Dict[str, Any])
+
+#embedding pool helpers | so a user can reuse the same embedding model with copy on write on LINUX ONLY | for windows im using threads
+#ONLY LINUX --------------------
+_embedding_pools: Dict[tuple, ProcessPoolExecutor] = {}
+_pool_registry_lock = threading.Lock()
+_worker_embedder = None #global process embedder
+
+
+def _init_worker(embedder_params: dict):
+    """
+    Runs once per subprocess when the pool starts.
+    Reconstructs the embedder from serializable params.
+    """
+    global _worker_embedder
+
+    class_module = embedder_params.pop("_class_module")
+    class_name   = embedder_params.pop("_class_name")
+
+    import importlib
+    module = importlib.import_module(class_module)
+    EmbedderClass = getattr(module, class_name)
+
+    _worker_embedder = EmbedderClass(**embedder_params)
+
+
+def _embed_batch_worker_process(texts: list) -> list:
+    """
+    Runs in a subprocess. Model is already loaded by _init_worker.
+    Returns a list of embedding lists (plain Python, pickle-safe).
+    """
+    start = time.perf_counter()
+    embedding = _worker_embedder.embed_documents(texts)
+    print(f"embedding docs in :{time.perf_counter() - start}")
+    return embedding
+
+
+
+def _get_embedder_params(embedder) -> dict:
+    """Extract pickle-safe reconstruction params from a Langchain embedder."""
+    import pickle
+    params = {
+        "_class_module": type(embedder).__module__,
+        "_class_name":   type(embedder).__name__,
+    }
+    for attr in ["model_name", "model", "model_kwargs", "encode_kwargs",
+                 "cache_folder", "api_key", "base_url", "deployment"]:
+        val = getattr(embedder, attr, None)
+        if val is not None:
+            try:
+                pickle.dumps(val)
+                params[attr] = val
+            except Exception:
+                pass
+    return params
+
+#ONLY LINUX ----------------
+
+def _embed_batch_worker_thread(texts: list, embedder) -> list:
+    """
+    Used by ThreadPoolExecutor on Windows.
+    The embedder object is passed directly — no pickling needed.
+    PyTorch releases the GIL during inference so threads run in parallel.
+    """
+    start = time.perf_counter()
+    embedding = embedder.embed_documents(texts)
+    print(f"embedding docs in :{time.perf_counter() - start}")
+    return embedding
+
+#OS CHECKER
+def _is_windows() -> bool:
+    return os.name == 'nt' or sys.platform == 'win32' or sys.platform =='win64'
+
+
+def _get_or_create_pool(embedder_params: dict, max_workers: int, embedder=None):
+    """
+    On Windows: returns a ThreadPoolExecutor (shared model, no spawning). pool = ThreadPoolExecutor
+    On Linux:   returns a ProcessPoolExecutor (separate processes, fork/spawn). pool = ProcessPoolExecutor
+    """
+    
+    pool_key = (
+        embedder_params.get("_class_name"),
+        embedder_params.get("model_name", ""),
+        max_workers,
+        "thread" if _is_windows() else "process",
+    )
+    with _pool_registry_lock:
+        if pool_key not in _embedding_pools:
+            if _is_windows():
+                # Threads: no subprocess overhead, GIL released during PyTorch ops
+                pool = ThreadPoolExecutor(max_workers=max_workers)
+            else:
+                # Processes: true parallelism on Linux via fork
+                pool = ProcessPoolExecutor(
+                    max_workers=max_workers,
+                    initializer=_init_worker,
+                    initargs=(dict(embedder_params),),
+                )
+            _embedding_pools[pool_key] = pool
+        return _embedding_pools[pool_key]
+
+
+def normalize_embeddings(embeddings: Any, expected_len: int) -> List[List[float]]:
+    """
+    Convert user-provided embeddings into a plain Python list of lists
+    with shape (expected_len, embedding_dim).
+    """
+    if embeddings is None:
+        return None
+
+    # 1. Handle pandas Series/DataFrame
+    if isinstance(embeddings, (pd.Series, pd.DataFrame)):
+        arr = embeddings.to_numpy()
+    # 2. Handle already a list/array-like
+    else:
+        arr = np.asarray(embeddings)
+
+    # 3. Ensure 2D shape
+    if arr.ndim == 1:
+        # Single embedding? Replicate it? Or assume it's one embedding per text?
+        # Usually a single 1D array means the user passed a single vector.
+        # But we expect shape (len(texts), dim). We'll treat it as one embedding.
+        if expected_len == 1:
+            arr = arr.reshape(1, -1)
+        else:
+            raise ValueError(
+                f"Embeddings array is 1D but {expected_len} texts were provided. "
+                "Expected shape ({expected_len}, embedding_dim)."
+            )
+    elif arr.ndim != 2:
+        raise ValueError(f"Embeddings must be 1D or 2D, got {arr.ndim}D")
+
+    # 4. Check length matches
+    if arr.shape[0] != expected_len:
+        raise ValueError(
+            f"Embeddings length ({arr.shape[0]}) does not match texts length ({expected_len})"
+        )
+
+    # 5. Convert to list of lists (for easy batching and downstream use)
+    return arr.tolist()
+
 
 #FAISS index creation helper functions
 def euclid_flat_faiss(dimensions:int,*kwargs: Any):
@@ -198,6 +342,8 @@ class MongoDBLocalVectorSearch(VectorStore):
             "next_faiss_id":self._next_faiss_id,
             "faiss_config":self._faiss_config
         }
+        #for a user to apply a max workers for the embedding process, otherwise it will spawn it on its own
+        self._max_embed_workers = kwargs.get("max_embed_workers", None) 
 
         # self._total_embeddings:int=0 #helper for ivf training
         self.db = self._collection.database
@@ -218,7 +364,7 @@ class MongoDBLocalVectorSearch(VectorStore):
 
         #for WAL 
         wal_path = f"logs/wal/{self.db_name}_{self.coll_name}_{self._index_id}.wal"
-        self.wal = WALManager(wal_path, buffer_size=5)
+        self.wal = WALManager(wal_path)
 
         #ADD TO RECOVERY
         
@@ -245,7 +391,7 @@ class MongoDBLocalVectorSearch(VectorStore):
         #for recovery | ON STARTUP | ON CRASH
         class_metadata = self._faiss_config
         class_metadata.update({"embedding_key":self._embedding_key})
-        print(class_metadata)
+        # print(class_metadata)
         self.recovery = RecoveryManager( 
             wal_path=wal_path, 
             mongodb_collection=self._collection, 
@@ -255,7 +401,7 @@ class MongoDBLocalVectorSearch(VectorStore):
 
         key = f"{self.db_name}.{self.coll_name}.{self._index_id}"
         snapshot_metadata = self.metadata.get(index_id=self._index_id) #very imp
-        print(snapshot_metadata)
+        # print(snapshot_metadata)
 
         if snapshot_metadata["total_snapshots"]==0:
             self._initialize_faiss_index()
@@ -406,6 +552,7 @@ class MongoDBLocalVectorSearch(VectorStore):
         return cls(collection,embedder,**kwargs)
 
 
+    
     #im thinking that instead of updating on every batch of data inserted,
     #ill just update(train) the faiss ivf index at the end of all inserts
     @traced_operation("adding texts")
@@ -431,38 +578,119 @@ class MongoDBLocalVectorSearch(VectorStore):
         operation_id =  kwargs.get("operation_id",f"op_insert_{uuid.uuid4().hex[:8]}")
         if not updating:
             self.wal.begin_transaction(operation_id=operation_id)
-        print("BEGIN")
-        batch_size=max(100, math.ceil(len(texts) // 100))
-        _metadatas:Union[List|Generator]=metadatas or [{} for _ in texts]
-        text_batch=[]
-        metadata_batch=[]
-        result_ids=[]
-        total_batches=math.ceil(len(texts)/batch_size)
-        batch_number=0
-        for i,(text,metadata) in enumerate(zip(texts,_metadatas)):
-            # self._total_embeddings+=1
-            text_batch.append(text)
-            metadata_batch.append(metadata)
-            if (i+1) % batch_size==0:
-                # self._requires_training= 'ivf' in self._faiss_config.get('index_type','flat')
-                batch_number+=1
-                print(f"BEGIN BATCH:{batch_number}")
-                result_ids.extend(self.insert_texts(texts=text_batch,metadatas=metadata_batch,batch_number=batch_number,total_batches=total_batches,batch_size=batch_size,operation_id=operation_id,updating=updating))
-                text_batch=[]
-                metadata_batch=[]
-        #for any remaining text in text_batch
-        if text_batch:
-            result_ids.extend(self.insert_texts(texts=text_batch,metadatas=metadata_batch,batch_number=batch_number,total_batches=total_batches,batch_size=batch_size,operation_id=operation_id,updating=updating))
-        #function that trains the faiss index if 'ivf' in the index_type 
-        #MUST FIX: if possible train the ivf in batches for memory efficiency, also try to train it in the background, 
-        # since this holds up the processes
-        # self._requires_training= 'ivf' in self._faiss_config.get('index_type','flat')
-        # if self._requires_training:
-        #     self.retrain_index()
-        if not updating:
-            self.wal.commit_transaction(operation_id=operation_id)
 
-        return result_ids
+        texts = list(texts)
+        _metadatas:Union[List|Generator] = metadatas or [{} for _ in texts]
+        embeddings = normalize_embeddings(kwargs.get("embeddings"), len(texts))
+
+
+        cpu_count = os.cpu_count() or 1
+        max_cap = math.ceil(cpu_count / 2) if not _is_windows() else min(cpu_count, 4)
+        # max_cap = math.ceil(cpu_count / 2) 
+        # max_cap = 4
+        max_workers = min(
+            kwargs.get("max_embed_workers", None) or getattr(self, "_max_embed_workers", None) or max_cap,
+            max_cap, 
+        )
+
+        #REMEMBER TO CHANGE THIS SO THAT IT BATCHES LARGE AMOUNTS AND THEN INSERTS 
+        #ALSO RTEMEMBER TO WRITE TO THE WAL AND COMMIT FOR EVERY BATCH SIZE INSERTS 
+        #BECAUSE DATA CONSISTENCY IS IMPORTANT AND EACH BATCH SHOULD BE TREATED LIKE A TRANSACTION
+
+        batch_size = kwargs.get("batch_size", min(1000, max(100, len(texts) // (max_workers * 2))))
+        # batch_size=max(100, math.ceil(len(texts) // 100))
+        total_batches = math.ceil(len(texts) / batch_size)
+        max_workers = min(max_workers, total_batches)
+
+        text_batches = [texts[i : i + batch_size]     for i in range(0, len(texts), batch_size)]
+        meta_batches = [_metadatas[i : i + batch_size] for i in range(0, len(_metadatas), batch_size)]
+        if embeddings is not None: 
+            embedding_batches = [
+                embeddings[i : i + batch_size]
+                for i in range(0, len(embeddings), batch_size)
+            ]
+            print(f"batch lengths , text:{len(text_batches)} and embeddings:{len(embedding_batches)}")
+        else:
+            embedding_batches = [None] * len(text_batches)
+
+        embedder_params = _get_embedder_params(self._embedder_model)
+        embedder = self._embedder_model  # direct reference for thread path
+        try:
+            if embeddings is not None or max_workers <= 1 or total_batches == 1:
+                # Sequential insertion path (covers both pre‑embedded and small workloads)
+                result_ids = []
+                for batch_num, (tb, mb, emb) in enumerate(
+                    zip(text_batches, meta_batches, embedding_batches), start=1
+                ):
+                    result_ids.extend(
+                        self.insert_texts(
+                            texts=tb,
+                            metadatas=mb,
+                            embeddings=emb,          # will be None if not provided
+                            batch_number=batch_num,
+                            total_batches=total_batches,
+                            operation_id=operation_id,
+                            updating=updating,
+                        )
+                    )
+                if not updating:
+                    self.wal.commit_transaction(operation_id=operation_id)
+                return result_ids
+            else:
+                #-----Parallel embedding path -------------------
+                pool = _get_or_create_pool(embedder_params, max_workers, embedder)
+
+                result_ids = []
+
+                if _is_windows():
+                    future_to_batch = {
+                        pool.submit(_embed_batch_worker_thread,tb,embedder) : (idx,tb,mb) 
+                        for idx, (tb,mb) in enumerate(zip(text_batches,meta_batches))
+                    }
+                else:
+                    # Submit all batches at once. The pool queues them — workers
+                    # pick up tasks as they finish previous ones.
+                    future_to_batch = {
+                        pool.submit(_embed_batch_worker_process, tb): (idx, tb, mb)
+                        for idx, (tb, mb) in enumerate(zip(text_batches, meta_batches))
+                    }
+
+                #insert each batch the moment its complete
+                # embeddings are ready,the other batches keep embedding in parallel
+                starter = time.perf_counter()
+                for future in as_completed(future_to_batch):
+                    print("START OF FUTURE",time.perf_counter()-starter)
+                    starter = time.perf_counter()
+
+                    start = time.perf_counter()
+                    idx, tb, mb = future_to_batch[future]
+                    resultwait = time.perf_counter()
+                    embeddings = future.result()  # raises if worker threw
+                    print(f"time to get the embeddings : {time.perf_counter()-resultwait}")
+                    uno_completion_time = time.perf_counter()
+                    result_ids.extend(self.insert_texts(
+                        texts        = tb,
+                        metadatas    = mb,
+                        embeddings   = embeddings,      # pre-computed, skip re-embedding
+                        batch_number = idx + 1,
+                        total_batches= total_batches,
+                        operation_id = operation_id,
+                        updating     = updating,
+                    ))
+                    del future_to_batch[future]
+                    if future in future_to_batch:
+                        print("FUTURE NOT DELETED, MEMORY NOT SAVED")
+                    print(f"1 insertion time : {time.perf_counter() - uno_completion_time}")
+                    print("1 FULL ",time.perf_counter()-start)
+
+            if not updating:
+                self.wal.commit_transaction(operation_id=operation_id)
+            return result_ids   
+
+        except Exception:
+            self.wal.abort_transaction(operation_id=operation_id)
+            raise
+
 
 
 
@@ -477,14 +705,22 @@ class MongoDBLocalVectorSearch(VectorStore):
             return []
         # operation_id=ObjectId()
         operation_id=kwargs.get("operation_id")
-        batch_size=kwargs.get("batch_size")
         batch_number=kwargs.get("batch_number")
+        batch_size=kwargs.get("batch_size")
         total_batches=kwargs.get("total_batches")
+        embeddings = kwargs.get("embeddings")
 
+        print(f"INSERT TEXTS , TEXT LEN:{len(texts)}")
         print("creating embeddings")
         embed_start = time.time()
-        embeddings=self._embedder_model.embed_documents(texts)
-        embeddings_np=np.array(embeddings).astype('float32')
+        if embeddings is None:
+            embeddings=self._embedder_model.embed_documents(texts) #automatically embed the texts
+        
+        if not isinstance(embeddings, np.ndarray):
+            embeddings_np = np.array(embeddings, dtype=np.float32)
+        else:
+            embeddings_np = embeddings.astype(np.float32, copy=False)
+
         print("completed embeddings:",time.time()-embed_start)
 
         if self._faiss_config.get('metric')=='cosine':
@@ -496,7 +732,7 @@ class MongoDBLocalVectorSearch(VectorStore):
             print("reusing ids:")
             while self._deleted_faiss_ids and len(faiss_ids)<len(texts):
                 reused_id=self._deleted_faiss_ids.pop()
-                print("reused_id:",reused_id)
+                # print("reused_id:",reused_id)
                 faiss_ids.append(reused_id)
 
         remaining_length=len(texts)-len(faiss_ids)
@@ -529,8 +765,9 @@ class MongoDBLocalVectorSearch(VectorStore):
             inserting.append(doc)
         #inserting the data
         print("inserting the docs")
+        mongo_insert_time = time.perf_counter()
         insertion_result=self._collection.insert_many(inserting)
-        print("inserted")
+        print(f"inserted into mongo in {time.perf_counter()-mongo_insert_time}")
         
         if hasattr(self._faiss_index,'add_with_ids'):
             self._faiss_index.add_with_ids(embeddings_np,faiss_ids)
@@ -542,7 +779,7 @@ class MongoDBLocalVectorSearch(VectorStore):
         result_ids=[]
         for i,inserted_id in enumerate(insertion_result.inserted_ids):
             faiss_id=int(faiss_ids[i])
-            self._faiss_to_mongo_id[faiss_id]=inserted_id
+            self._faiss_to_mongo_id[faiss_id]=inserted_id #this is an OBJECTID
             result_ids.append(str(inserted_id))
         print("updated the mappings")
         # if not updating:
@@ -730,7 +967,7 @@ class MongoDBLocalVectorSearch(VectorStore):
             **kwargs
         ) #returns a dict acknowleding the delete, not the deleted ids 
         #if it commits the delete, then crashes, what will i do ?
-        print("return from deleted ids in update:", deleted_mongo_ids,deleted_faiss_id)
+        # print("return from deleted ids in update:", deleted_mongo_ids,deleted_faiss_id)
         added_ids=self.add_texts(
             texts=texts,
             metadatas=metadatas,
@@ -921,7 +1158,7 @@ class MongoDBLocalVectorSearch(VectorStore):
                 if idx == -1 or idx not in self._faiss_to_mongo_id or idx in self._deleted_faiss_ids:
                     print(idx)
                     continue
-                mongo_id = self._faiss_to_mongo_id[idx]
+                mongo_id = self._faiss_to_mongo_id[idx] #this is object id already
                 candidates.append((idx, mongo_id, dist))
         
         print("ALL CANDIDATES",candidates)
@@ -930,14 +1167,14 @@ class MongoDBLocalVectorSearch(VectorStore):
         candidates=candidates[:k]
         print("TOP K CANDIDATES:",candidates)
         #batch fetching
-        mongo_ids = [mid for _, mid, _ in candidates]
+        mongo_ids = [mid for _, mid, _ in candidates] #obj mongo id list
         # obj_mongo_ids = convert_to_ObjectId(mongo_ids)
         # print(obj_mongo_ids)
         docs = list(self._collection.find(
             {"_id": {"$in": mongo_ids}},
             {self._embedding_key: 0}
         ))
-        doc_map = {doc["_id"]: doc for doc in docs}
+        doc_map = {doc["_id"]: doc for doc in docs} #object id : some doc
         print("DOC MAP:",doc_map)
         results = []
         for fid, mid, dist in candidates:
@@ -949,7 +1186,7 @@ class MongoDBLocalVectorSearch(VectorStore):
                 k: v for k, v in doc.items()
                 if k not in [self._text_key, self._embedding_key, "_id", "faiss_id"]
             }
-            # [Document,Distance]
+            # [Document,Distance] 1_000_000 * 382 * 4 = 1.528GB
             results.append((Document(page_content=text, metadata=metadata), float(dist)))
             if len(results) >= k:
                 break

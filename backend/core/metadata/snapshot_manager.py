@@ -38,7 +38,7 @@ class SnapshotManager:
         self.collname=collname
         
         snapshot_metadata=self.get_snapshot_metadata()
-        print("on start snapshot metadata:",snapshot_metadata)
+        # print("on start snapshot metadata:",snapshot_metadata)
         if not snapshot_metadata:
             #create the snapshot
             index_info={

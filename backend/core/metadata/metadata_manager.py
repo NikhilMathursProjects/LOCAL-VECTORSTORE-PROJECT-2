@@ -68,8 +68,8 @@ class MetadataManager:
         """
         with self._lock:
             self._load()
-            print("INDEX ID:",index_id)
-            print("INDEXES:",self._index,"\n\n")
+            # print("INDEX ID:",index_id)
+            # print("INDEXES:",self._index,"\n\n")
             if index_id in self._index:
                 return self._index[index_id].copy()
             

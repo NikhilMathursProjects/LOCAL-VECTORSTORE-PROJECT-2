@@ -79,8 +79,10 @@
 
 
 # for i in range(0,1000,10):
-#     print("operation:",i/10)
-
-m={1:"meow",2:"bow"}
-if 1 in m:
-    print("yeah")
+#     print("operation:",i/10)l
+a = {
+    1:"abc"
+}
+print(a)
+del a[1]
+print(a)

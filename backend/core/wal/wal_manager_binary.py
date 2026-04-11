@@ -142,6 +142,7 @@ class WALManager:
         and then fsync to ensure completely written to disk so safe from crash
         """
         print("flushing")
+        start = time.perf_counter()
         if not self.buffer:
             return
         
@@ -151,6 +152,7 @@ class WALManager:
         self.wal_fd.flush()
         os.fsync(self.wal_fd.fileno())
         self.buffer.clear()
+        print(f"flushed to wal: {time.perf_counter()-start}")
     
     def _log_record(self, record_type: RecordType, data: Dict[str, Any]) -> int:
         """
@@ -172,16 +174,16 @@ class WALManager:
             
             # if len(self.buffer) >= self.buffer_size:
             #     self._flush()
-            print("buffer_size:",len(self.buffer))
+            print("BUFFER SIZE:",len(self.buffer))
             # if time.time()-self.timer >5:
             #     self.timer=time.time()
             #     self._flush()
-            # if len(self.buffer)>=self.buffer_size:
-            #     self._flush()
-            if time.time()-self.timer >1 or len(self.buffer)>=self.buffer_size:
-                print(time.time()-self.timer)
-                self.timer=time.time()
+            if len(self.buffer)>=self.buffer_size:
                 self._flush()
+            # if time.time()-self.timer >0.5 or len(self.buffer)>=self.buffer_size:
+            #     print(time.time()-self.timer)
+            #     self.timer=time.time()
+            #     self._flush()
             
             return lsn
     

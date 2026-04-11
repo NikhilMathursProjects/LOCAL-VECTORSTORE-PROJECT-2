@@ -332,7 +332,7 @@ class RecoveryManager:
 
     def recoverer(self,index_type:str,faiss_index,checkpoint_mappings:Dict[str,Any],checkpoint_deleted:Set[Any],checkpoint_next_faiss_ids:int):
         logger.info("STARTING CRASH RECOVERY")
-        print("index_type:",index_type)
+        # print("index_type:",index_type)
         
         report = {
             "status": "unknown",
@@ -359,7 +359,7 @@ class RecoveryManager:
         
         print("WAL RECORDS LENGTH:",len(wal_records))
         transactions = self._analyze_transactions(wal_records)
-        print("TRANSACTIONS:------:\n\n",transactions)
+        # print("TRANSACTIONS:------:\n\n",transactions)
         index_metadata = transactions["index_metadata"]
         committed = transactions["committed"]
         uncommitted = transactions["uncommitted"]
@@ -386,11 +386,20 @@ class RecoveryManager:
             mongo_delete =[ str(mid) for mid in metadata["mongo_delete"] ] #same reason
             deleted_records = metadata["deleted_records"] #signifies that the operation was a delete and that it was an update op
 
-            if faiss_add and not faiss_delete: #uncommitted add
-                obj_mongo_ids = self.convert_to_ObjectId(mongo_add)
-                deletion_result = self._collection.delete_many({
-                    '_id': {'$in': obj_mongo_ids}
-                })
+            if faiss_add and not faiss_delete: #uncommitted add | can mean that there is overextended data (which is not written in the wal)<the add cannot be from an update because then there would be a delete with it>
+                # obj_mongo_ids = self.convert_to_ObjectId(mongo_add)
+
+                # del_res = []
+                # batch_size = 10000
+                # obj_mongo_batches = [ obj_mongo_ids[i:i+batch_size] for i in range(0,len(obj_mongo_ids),batch_size)]
+                # del obj_mongo_ids
+
+                # for obj_mongo_ids in obj_mongo_batches:
+                #     deletion_result = self.mongodb_collection.delete_many({
+                #         '_id': {'$in': obj_mongo_ids}
+                #     })
+                #dont do anything | i just let whatever has been inserted into mongodb exist, but i have to update the wal with the inserted data, the faiss ids, and mongo ids
+                continue
             
             elif faiss_delete and not faiss_add: #uncommitted delete
                 obj_mongo_ids = self.convert_to_ObjectId(mongo_delete)
@@ -398,16 +407,16 @@ class RecoveryManager:
 
                 if len(deleted_records)>0:
                     for obj_id in obj_mongo_ids:
-                        existing = self._collection.find_one({"_id": obj_id})
+                        existing = self.mongodb_collection.find_one({"_id": obj_id})
 
                         if existing is None: #that means that the dcoument was deleted
                             original_doc = doc_by_id.get(str(obj_id),None)
                             if original_doc:
-                                self._collection.insert_one(original_doc)
+                                self.mongodb_collection.insert_one(original_doc)
 
                         else: #doc still exists in mongodb, but still in deleting state
                             if existing.get("state") == "DELETING" and existing.get("delete_operation_id") == opid:
-                                self._collection.update_one(
+                                self.mongodb_collection.update_one(
                                     {"_id": obj_id},
                                     {
                                         "$set": {"state": "ACTIVE"},
@@ -418,9 +427,14 @@ class RecoveryManager:
                 #reverse its process, first delete the added doc if it exists, then add the old doc back
                 #all the added mongo ids (if they even exist) This is the add text part of the update. rollback the add if any
                 added_obj_mongo_ids = self.convert_to_ObjectId(mongo_add) 
-                deletion_result = self._collection.delete_many({
-                    '_id': {'$in': added_obj_mongo_ids}
-                })
+                batch_size = 10000
+                obj_mongo_batches = [ added_obj_mongo_ids[i:i+batch_size] for i in range(0,len(added_obj_mongo_ids),batch_size)]
+                del added_obj_mongo_ids
+
+                for obj_mongo_ids in obj_mongo_batches:
+                    deletion_result = self.mongodb_collection.delete_many({
+                        '_id': {'$in': obj_mongo_ids}
+                    })
 
                 #now rollback the delete if any
                 deleted_obj_mongo_ids = self.convert_to_ObjectId(mongo_delete)
@@ -428,16 +442,16 @@ class RecoveryManager:
 
                 if len(deleted_records)>0:
                     for obj_id in deleted_obj_mongo_ids:
-                        existing = self._collection.find_one({"_id": obj_id})
+                        existing = self.mongodb_collection.find_one({"_id": obj_id})
 
                         if existing is None: #that means that the dcoument was deleted
                             original_doc = doc_by_id.get(str(obj_id),None)
                             if original_doc:
-                                self._collection.insert_one(original_doc)
+                                self.mongodb_collection.insert_one(original_doc)
 
                         else: #doc still exists in mongodb, but still in deleting state
                             if existing.get("state") == "DELETING" and existing.get("delete_operation_id") == opid:
-                                self._collection.update_one(
+                                self.mongodb_collection.update_one(
                                     {"_id": obj_id},
                                     {
                                         "$set": {"state": "ACTIVE"},
@@ -459,48 +473,51 @@ class RecoveryManager:
 
         #step 1 , delete from the checkpoint index
         to_delete = list(steady_deleted - checkpoint_deleted)
-        to_delete_np = np.array(to_delete).astype('int64')
-        if hasattr(faiss_index,"remove_ids") and index_type!="hnsw":
-            faiss_index.remove_ids(to_delete_np)
+        if to_delete:
+            to_delete_np = np.array(to_delete).astype('int64')
+            if hasattr(faiss_index,"remove_ids") and index_type!="hnsw":
+                faiss_index.remove_ids(to_delete_np)
         
         #step 2 , delete the new ids from checkpoint index (incase there is an updated id where they have the same id, but diff embeddings)
         new_to_delete = list(new_faiss_ids)
-        new_to_delete_np = np.array(new_to_delete).astype('int64')
-        if hasattr(faiss_index,"remove_ids") and index_type!="hnsw":
-            faiss_index.remove_ids(new_to_delete_np)
+        if new_to_delete:
+            new_to_delete_np = np.array(new_to_delete).astype('int64')
+            if hasattr(faiss_index,"remove_ids") and index_type!="hnsw":
+                faiss_index.remove_ids(new_to_delete_np)
         
         #step 3 , add the new ids back into the index with their respective embeddings
         #ordered
         new_to_add = list(new_faiss_ids)
-        mongo_ids = [str(steady_mappings[fid]) for fid in new_to_add]
-        obj_mongo_ids = self.convert_to_ObjectId(mongo_ids)
+        if new_to_add:
+            mongo_ids = [str(steady_mappings[fid]) for fid in new_to_add]
+            obj_mongo_ids = self.convert_to_ObjectId(mongo_ids)
 
-        documents = list(self.mongodb_collection.find(
-            {
-                "_id": {"$in": obj_mongo_ids}
-            }
-        ))
+            if obj_mongo_ids:
+                documents = list(self.mongodb_collection.find(
+                    {
+                        "_id": {"$in": obj_mongo_ids}
+                    }
+                ))
         
-        id_to_embeddings = {}
-        print("HERE:",self.class_metadata)
-        for doc in documents:
-            id_to_embeddings[str(doc["_id"])] = doc[self.class_metadata["embedding_key"]]
+                id_to_embeddings = {}
+                for doc in documents:
+                    id_to_embeddings[str(doc["_id"])] = doc[self.class_metadata["embedding_key"]]
+                
+                ordered_embeddings = []
+                for fid in new_to_add:
+                    mongo_id = str(steady_mappings[fid])
+                    emb = id_to_embeddings.get(mongo_id,None)
+                    if emb is None:
+                        # Should not happen if data is consistent; handle gracefully
+                        raise ValueError(f"Embedding not found for faiss id {fid} (mongo id {mongo_id})")
+                    ordered_embeddings.append(emb)
         
-        ordered_embeddings = []
-        for fid in new_to_add:
-            mongo_id = str(steady_mappings[fid])
-            emb = id_to_embeddings.get(mongo_id,None)
-            if emb is None:
-                # Should not happen if data is consistent; handle gracefully
-                raise ValueError(f"Embedding not found for faiss id {fid} (mongo id {mongo_id})")
-            ordered_embeddings.append(emb)
-        
-        faiss_ids_np = np.array(new_to_add).astype("int64")
-        ordered_embeddings_np = np.array(ordered_embeddings).astype('float32')
-        if hasattr(faiss_index,'add_with_ids'):
-            faiss_index.add_with_ids(ordered_embeddings_np,faiss_ids_np)
-        else:
-            faiss_index.add(ordered_embeddings_np)
+                faiss_ids_np = np.array(new_to_add).astype("int64")
+                ordered_embeddings_np = np.array(ordered_embeddings).astype('float32')
+                if hasattr(faiss_index,'add_with_ids'):
+                    faiss_index.add_with_ids(ordered_embeddings_np,faiss_ids_np)
+                else:
+                    faiss_index.add(ordered_embeddings_np)
         
         #so now faiss is updated, i have the steady mappings, steady deleted, steady_next_id | so i return these back
 
